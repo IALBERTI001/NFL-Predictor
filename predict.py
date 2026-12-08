@@ -3,9 +3,10 @@
 NFL matchup predictor (CLI) - two formula versions, shown side by side.
 
 Usage:
-    python predict.py Texans Steelers                 # away team first, home team second
+    python predict.py Texans Steelers                 # away team first, home team second (best version)
+    python predict.py Texans Steelers --model all     # every version side by side
     python predict.py Chiefs Bills --home neutral     # e.g. an overseas or Super Bowl game
-    python predict.py Texans Steelers --model v2      # just one version
+    python predict.py Texans Steelers --model v2      # one specific version
     python predict.py HOU PIT --a-qb 103.6 --b-rushdef 1   # override any number by hand
 
 Every part is scored 0-100. Ranks turn into scores as: 1st = 100, 32nd = ~3.
@@ -659,9 +660,9 @@ def main():
     p = argparse.ArgumentParser(description="Predict an NFL matchup.")
     p.add_argument("team_a")
     p.add_argument("team_b")
-    p.add_argument("--model", choices=("v1", "v2", "v3", "both"), default="both",
-                   help="v1 = simple, v2 = with run/pass matchups, v3 = tuned (after tune.py), "
-                        "both = every version side by side (default)")
+    p.add_argument("--model", choices=("best", "v1", "v2", "v3", "all"), default="best",
+                   help="best = the tuned version if tune.py has run, else v2 (default); "
+                        "v1 = simple, v2 = run/pass matchups, v3 = tuned; all = every version side by side")
     p.add_argument("--home", choices=("a", "b", "neutral"), default="b",
                    help="which team is at home: b (the second team, default), a, or neutral")
     for side in ("a", "b"):
@@ -683,7 +684,12 @@ def main():
         p.add_argument(f"--{side}-rushdef", type=int, help="run defense rank (1-32)")
         p.add_argument(f"--{side}-passdef", type=int, help="pass defense rank (1-32)")
     args = p.parse_args()
-    versions = [v for v in ("v1", "v2", "v3") if v in WEIGHTS] if args.model == "both" else [args.model]
+    if args.model == "best":
+        versions = ["v3" if "v3" in WEIGHTS else "v2"]
+    elif args.model == "all":
+        versions = [v for v in ("v1", "v2", "v3") if v in WEIGHTS]
+    else:
+        versions = [args.model]
     if "v3" in versions and "v3" not in WEIGHTS:
         sys.exit("No tuned version yet. Run tune.py first (menu: Tune the weights).")
 
@@ -710,9 +716,11 @@ def main():
                 st.stop()
                 sys.exit(f"Couldn't reach ESPN ({e}). Check your connection, or pass every number by hand.")
 
-        st.set(f"Checking {args.team_a}: QBs, injuries, kicker")
+        if not all_manual:
+            st.set(f"Checking {args.team_a}: QBs, injuries, kicker")
         a = build_team("a", args.team_a, oa, ctx, versions)
-        st.set(f"Checking {args.team_b}: QBs, injuries, kicker")
+        if not all_manual:
+            st.set(f"Checking {args.team_b}: QBs, injuries, kicker")
         b = build_team("b", args.team_b, ob, ctx, versions)
         st.stop("Data ready" if not all_manual else None)
     if MATCHUPS & set(versions):
