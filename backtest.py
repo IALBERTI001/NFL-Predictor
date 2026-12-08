@@ -1,0 +1,265 @@
+#!/usr/bin/env python3
+"""
+Backtest for predict.py: how often would each formula version have picked the winner?
+
+Usage:
+    python backtest.py                 # this season, from week 4 on
+    python backtest.py --season 2025   # a past season
+    python backtest.py --start-week 6  # skip more early weeks (more data per team)
+
+How it stays honest (no peeking at the future):
+    For a game in week N, every team stat is rebuilt ONLY from that team's games in
+    weeks 1 to N-1. Ranks are worked out across all 32 teams as of that week.
+    So a week 5 game uses where teams ranked going into week 5, not today's rankings.
+
+What it can't do:
+    Past injury reports aren't in ESPN's free feed, so health is set to 100 for both
+    teams in every game. The backtest grades the QB, defense and run/pass parts only.
+
+Downloaded games are saved to nfl_cache_<season>.json so later runs are fast.
+Only the Python standard library is used, and it reuses the scoring from predict.py,
+so keep both files in the same folder.
+"""
+
+import argparse
+import json
+import math
+import os
+import sys
+import urllib.request
+from collections import defaultdict
+from concurrent.futures import ThreadPoolExecutor
+
+from predict import (GREEN, YELLOW, RED, BOLD, RESET, WEIGHTS, home_bonus, rank, rank_score,
+                     qb_score, matchup, win_prob, total, season_year)
+
+SCOREBOARD = "https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard"
+SUMMARY = "https://site.api.espn.com/apis/site/v2/sports/football/nfl/summary"
+
+
+def get(url):
+    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+    with urllib.request.urlopen(req, timeout=20) as r:
+        return json.loads(r.read().decode())
+
+
+# ---------- downloading ----------
+def week_games(season, week):
+    data = get(f"{SCOREBOARD}?seasontype=2&week={week}&dates={season}")
+    games = []
+    for ev in data.get("events", []):
+        comp = ev["competitions"][0]
+        if not comp.get("status", {}).get("type", {}).get("completed"):
+            continue
+        teams = {c["homeAway"]: c for c in comp["competitors"]}
+        games.append({
+            "id": ev["id"], "week": week,
+            "home": teams["home"]["team"]["id"], "away": teams["away"]["team"]["id"],
+            "home_name": teams["home"]["team"]["displayName"],
+            "away_name": teams["away"]["team"]["displayName"],
+            "home_pts": int(teams["home"]["score"]), "away_pts": int(teams["away"]["score"]),
+        })
+    return games
+
+
+def num(x):
+    try:
+        return float(str(x).replace(",", ""))
+    except (TypeError, ValueError):
+        return 0.0
+
+
+def box_stats(game_id):
+    """Per-team totals from one finished game: passing line, rushing yards, net passing yards."""
+    data = get(f"{SUMMARY}?event={game_id}")
+    out = {}
+    for t in data.get("boxscore", {}).get("teams", []):
+        tid = t["team"]["id"]
+        stats = {s.get("name"): s.get("displayValue") for s in t.get("statistics", [])}
+        out[tid] = {"rush_yds": num(stats.get("rushingYards")),
+                    "net_pass_yds": num(stats.get("netPassingYards")),
+                    "cmp": 0.0, "att": 0.0, "pyds": 0.0, "td": 0.0, "int": 0.0}
+    for t in data.get("boxscore", {}).get("players", []):
+        tid = t["team"]["id"]
+        for cat in t.get("statistics", []):
+            if cat.get("name") != "passing":
+                continue
+            labels = [l.upper() for l in cat.get("labels", [])]
+            for a in cat.get("athletes", []):
+                row = dict(zip(labels, a.get("stats", [])))
+                ca = row.get("C/ATT", "0/0").split("/")
+                out[tid]["cmp"] += num(ca[0])
+                out[tid]["att"] += num(ca[1] if len(ca) > 1 else 0)
+                out[tid]["pyds"] += num(row.get("YDS"))
+                out[tid]["td"] += num(row.get("TD"))
+                out[tid]["int"] += num(row.get("INT"))
+    return out
+
+
+def load_season(season, last_week):
+    cache_file = f"nfl_cache_{season}.json"
+    cache = {}
+    if os.path.exists(cache_file):
+        with open(cache_file) as f:
+            cache = json.load(f)
+
+    games = []
+    for week in range(1, last_week + 1):
+        key = f"week{week}"
+        if key not in cache:
+            wk = week_games(season, week)
+            if not wk:
+                continue  # week not played yet
+            with ThreadPoolExecutor(max_workers=8) as pool:
+                boxes = list(pool.map(lambda g: box_stats(g["id"]), wk))
+            for g, b in zip(wk, boxes):
+                g["box"] = b
+            cache[key] = wk
+            with open(cache_file, "w") as f:
+                json.dump(cache, f)
+            print(f"  downloaded week {week} ({len(wk)} games)", file=sys.stderr)
+        games.extend(cache[key])
+    return games
+
+
+# ---------- rebuilding stats as of a given week ----------
+def passer_rating(cmp, att, yds, td, ints):
+    if att <= 0:
+        return 0.0
+    clamp = lambda v: max(0.0, min(2.375, v))
+    a = clamp((cmp / att - 0.3) * 5)
+    b = clamp((yds / att - 3) * 0.25)
+    c = clamp(td / att * 20)
+    d = clamp(2.375 - ints / att * 25)
+    return (a + b + c + d) / 6 * 100
+
+
+def standings_before(games, week):
+    """Each team's season totals using only games before `week`."""
+    tot = defaultdict(lambda: defaultdict(float))
+    for g in games:
+        if g["week"] >= week:
+            continue
+        for me, them in (("home", "away"), ("away", "home")):
+            tid, oid = g[me], g[them]
+            mine, theirs = g["box"].get(tid, {}), g["box"].get(oid, {})
+            t = tot[tid]
+            t["games"] += 1
+            t["pts_allowed"] += g[f"{them}_pts"]
+            t["rush_yds"] += mine.get("rush_yds", 0)
+            t["pass_yds"] += mine.get("net_pass_yds", 0)
+            t["rush_allowed"] += theirs.get("rush_yds", 0)
+            t["pass_allowed"] += theirs.get("net_pass_yds", 0)
+            for k in ("cmp", "att", "pyds", "td", "int"):
+                t[k] += mine.get(k, 0)
+    return tot
+
+
+def ranks_before(games, week):
+    tot = standings_before(games, week)
+    per_game = lambda key: {tid: t[key] / t["games"] for tid, t in tot.items() if t["games"]}
+    return tot, {
+        "def": rank(per_game("pts_allowed"), low_is_good=True),
+        "rushoff": rank(per_game("rush_yds"), low_is_good=False),
+        "passoff": rank(per_game("pass_yds"), low_is_good=False),
+        "rushdef": rank(per_game("rush_allowed"), low_is_good=True),
+        "passdef": rank(per_game("pass_allowed"), low_is_good=True),
+    }
+
+
+def team_profile(tid, tot, ranks):
+    t = tot[tid]
+    rating = passer_rating(t["cmp"], t["att"], t["pyds"], t["td"], t["int"])
+    # health and kicker are neutral here: past injury reports and kick distances aren't in the box scores
+    return {"qb": qb_score(rating), "d": rank_score(ranks["def"][tid]), "h": 100.0, "k": 50.0,
+            "ranks": {k: ranks[k][tid] for k in ("rushoff", "passoff", "rushdef", "passdef")}}
+
+
+# ---------- grading ----------
+def grade(games, start_week):
+    results = {v: {"right": 0, "n": 0, "brier": 0.0} for v in WEIGHTS}
+    weekly = defaultdict(lambda: {v: [0, 0] for v in WEIGHTS})
+    weeks = sorted({g["week"] for g in games if g["week"] >= start_week})
+    for week in weeks:
+        tot, ranks = ranks_before(games, week)
+        for g in (g for g in games if g["week"] == week):
+            if g["home_pts"] == g["away_pts"]:
+                continue  # skip ties
+            h, a = g["home"], g["away"]
+            if h not in ranks["def"] or a not in ranks["def"]:
+                continue  # a team with no games yet (e.g. early bye)
+            H, A = team_profile(h, tot, ranks), team_profile(a, tot, ranks)
+            H["run"] = matchup(H["ranks"]["rushoff"], A["ranks"]["rushdef"])
+            H["pass"] = matchup(H["ranks"]["passoff"], A["ranks"]["passdef"])
+            A["run"] = matchup(A["ranks"]["rushoff"], H["ranks"]["rushdef"])
+            A["pass"] = matchup(A["ranks"]["passoff"], H["ranks"]["passdef"])
+            home_won = g["home_pts"] > g["away_pts"]
+            for v in WEIGHTS:
+                p = win_prob(total(H, v) + home_bonus(g["home_name"])[0], total(A, v))
+                right = (p > 0.5) == home_won
+                r = results[v]
+                r["n"] += 1
+                r["right"] += right
+                r["brier"] += (p - home_won) ** 2
+                weekly[week][v][0] += right
+                weekly[week][v][1] += 1
+    return results, weekly
+
+
+def pct_color(p):
+    return GREEN if p >= 60 else RED if p < 52 else YELLOW
+
+
+def report(results, weekly, season, start_week):
+    print(f"\n{BOLD}Backtest: {season} season, weeks {start_week}+{RESET}")
+    print("  (health set to 100 for every team - no past injury data)\n")
+    print("  week   v1 simple    v2 matchups")
+    for week in sorted(weekly):
+        cells = []
+        for v in WEIGHTS:
+            right, n = weekly[week][v]
+            p = right / n * 100 if n else 0
+            cells.append(f"{pct_color(p)}{right:2d}/{n:<2d} {p:3.0f}%{RESET}")
+        print(f"  {week:>4}   {cells[0]}   {cells[1]}")
+
+    print(f"\n{BOLD}Overall{RESET}")
+    best = None
+    for v, label in (("v1", "simple  "), ("v2", "matchups")):
+        r = results[v]
+        if not r["n"]:
+            continue
+        acc = r["right"] / r["n"] * 100
+        brier = r["brier"] / r["n"]
+        print(f"  {v} {label}  {pct_color(acc)}{r['right']}/{r['n']} correct = {acc:.1f}%{RESET}"
+              f"   confidence score {brier:.3f} (lower is better, coin flip = 0.250)")
+        if best is None or acc > best[1]:
+            best = (v, acc)
+    if results["v1"]["n"]:
+        a1 = results["v1"]["right"] / results["v1"]["n"] * 100
+        a2 = results["v2"]["right"] / results["v2"]["n"] * 100
+        if abs(a1 - a2) < 2:
+            print(f"  {YELLOW}The two versions are basically tied.{RESET}")
+        else:
+            print(f"  {GREEN}{best[0]} picked more winners.{RESET}")
+    print("\n  For scale: picking the home team every time usually lands around 55%,"
+          "\n  and the betting favorite usually wins about 65-68% of games.\n")
+
+
+def main():
+    p = argparse.ArgumentParser(description="Backtest both predict.py formula versions.")
+    p.add_argument("--season", type=int, default=season_year())
+    p.add_argument("--start-week", type=int, default=4, help="first week to grade (needs earlier weeks for stats)")
+    p.add_argument("--last-week", type=int, default=18)
+    args = p.parse_args()
+    try:
+        games = load_season(args.season, args.last_week)
+    except Exception as e:
+        sys.exit(f"Couldn't reach ESPN ({e}). Check your connection and try again.")
+    if not games:
+        sys.exit("No finished games found for that season.")
+    results, weekly = grade(games, args.start_week)
+    report(results, weekly, args.season, args.start_week)
+
+
+if __name__ == "__main__":
+    main()
