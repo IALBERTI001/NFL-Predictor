@@ -28,19 +28,27 @@ import os
 import sys
 import urllib.request
 from collections import defaultdict
-from concurrent.futures import ThreadPoolExecutor
+import time
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from predict import (GREEN, YELLOW, RED, BOLD, RESET, WEIGHTS, home_bonus, rank, rank_score,
+from predict import (GREEN, YELLOW, RED, BOLD, RESET, WEIGHTS, Status, home_bonus, rank, rank_score,
                      qb_score, matchup, win_prob, total, season_year)
 
 SCOREBOARD = "https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard"
 SUMMARY = "https://site.api.espn.com/apis/site/v2/sports/football/nfl/summary"
+TRIES = 3  # ESPN sometimes stalls; retry a request before giving up
 
 
 def get(url):
-    req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
-    with urllib.request.urlopen(req, timeout=20) as r:
-        return json.loads(r.read().decode())
+    for attempt in range(1, TRIES + 1):
+        try:
+            req = urllib.request.Request(url, headers={"User-Agent": "Mozilla/5.0"})
+            with urllib.request.urlopen(req, timeout=20) as r:
+                return json.loads(r.read().decode())
+        except Exception:
+            if attempt == TRIES:
+                raise
+            time.sleep(2 * attempt)
 
 
 # ---------- downloading ----------
@@ -96,28 +104,35 @@ def box_stats(game_id):
     return out
 
 
-def load_season(season, last_week):
+def load_season(season, last_week, st):
     cache_file = f"nfl_cache_{season}.json"
     cache = {}
     if os.path.exists(cache_file):
         with open(cache_file) as f:
             cache = json.load(f)
+        if cache:
+            st.log(f"Using {len(cache)} saved week(s) from {cache_file}", GREEN)
 
     games = []
     for week in range(1, last_week + 1):
         key = f"week{week}"
         if key not in cache:
+            st.set(f"Week {week}: getting the schedule")
             wk = week_games(season, week)
             if not wk:
                 continue  # week not played yet
+            done = 0
+            st.set(f"Week {week}: box scores 0/{len(wk)}")
             with ThreadPoolExecutor(max_workers=8) as pool:
-                boxes = list(pool.map(lambda g: box_stats(g["id"]), wk))
-            for g, b in zip(wk, boxes):
-                g["box"] = b
+                futures = {pool.submit(box_stats, g["id"]): g for g in wk}
+                for fut in as_completed(futures):
+                    futures[fut]["box"] = fut.result()
+                    done += 1
+                    st.set(f"Week {week}: box scores {done}/{len(wk)}")
             cache[key] = wk
             with open(cache_file, "w") as f:
                 json.dump(cache, f)
-            print(f"  downloaded week {week} ({len(wk)} games)", file=sys.stderr)
+            st.log(f"  downloaded week {week} ({len(wk)} games) - saved")
         games.extend(cache[key])
     return games
 
@@ -251,13 +266,18 @@ def main():
     p.add_argument("--start-week", type=int, default=4, help="first week to grade (needs earlier weeks for stats)")
     p.add_argument("--last-week", type=int, default=18)
     args = p.parse_args()
-    try:
-        games = load_season(args.season, args.last_week)
-    except Exception as e:
-        sys.exit(f"Couldn't reach ESPN ({e}). Check your connection and try again.")
-    if not games:
-        sys.exit("No finished games found for that season.")
-    results, weekly = grade(games, args.start_week)
+    with Status() as st:
+        try:
+            games = load_season(args.season, args.last_week, st)
+        except Exception as e:
+            st.stop()
+            sys.exit(f"Couldn't reach ESPN ({e}). Weeks already downloaded are saved - run it again to continue.")
+        if not games:
+            st.stop()
+            sys.exit("No finished games found for that season.")
+        st.set(f"Grading {len(games)} games, week by week")
+        results, weekly = grade(games, args.start_week)
+        st.stop(f"Graded {len(games)} games")
     report(results, weekly, args.season, args.start_week)
 
 

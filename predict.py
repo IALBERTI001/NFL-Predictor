@@ -52,6 +52,8 @@ import math
 import os
 import re
 import sys
+import threading
+import time
 import urllib.request
 from concurrent.futures import ThreadPoolExecutor
 
@@ -138,6 +140,81 @@ def color_score(v, good=70, bad=40):
 def color_pct(p):
     c = GREEN if p > 55 else RED if p < 45 else YELLOW
     return f"{c}{p:3.0f}%{RESET}"
+
+
+# ---------- status line ----------
+class Status:
+    """One live line on screen that says what the script is doing right now.
+
+    Spinner + current step + total seconds. Yellow while working. Turns red with
+    "still waiting" when one step takes longer than SLOW seconds, so a slow server
+    never looks like a frozen script. log() prints a permanent line above it.
+    """
+    FRAMES = "|/-\\"
+    SLOW = 15
+
+    def __init__(self):
+        self.live = sys.stderr.isatty()
+        self.text = ""
+        self.start = self.step_start = time.time()
+        self._stop = threading.Event()
+        self._lock = threading.Lock()
+        self._width = 0
+        self._thread = None
+
+    def __enter__(self):
+        if self.live:
+            self._thread = threading.Thread(target=self._run, daemon=True)
+            self._thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self.stop()
+
+    def set(self, text):
+        with self._lock:
+            self.text = text
+            self.step_start = time.time()
+        if not self.live:
+            print(f"... {text}", file=sys.stderr, flush=True)
+
+    def log(self, text, color=""):
+        with self._lock:
+            self._clear()
+            print(f"{color}{text}{RESET if color else ''}", file=sys.stderr, flush=True)
+
+    def stop(self, final=None):
+        self._stop.set()
+        if self._thread:
+            self._thread.join()
+            self._thread = None
+        with self._lock:
+            self._clear()
+        if final:
+            secs = time.time() - self.start
+            print(f"{GREEN}OK {final} ({secs:.0f}s){RESET}", file=sys.stderr, flush=True)
+
+    def _clear(self):
+        if self.live and self._width:
+            sys.stderr.write("\r" + " " * self._width + "\r")
+            sys.stderr.flush()
+            self._width = 0
+
+    def _run(self):
+        i = 0
+        while not self._stop.wait(0.2):
+            with self._lock:
+                now = time.time()
+                step = now - self.step_start
+                slow = step > self.SLOW
+                color = RED if slow else YELLOW
+                extra = f"  - still waiting on ESPN ({step:.0f}s)" if slow else ""
+                line = f"{self.FRAMES[i % 4]} {self.text}{extra}  [{now - self.start:.0f}s]"
+                pad = max(0, self._width - len(line))
+                sys.stderr.write(f"\r{color}{line}{RESET}{' ' * pad}")
+                sys.stderr.flush()
+                self._width = len(line)
+            i += 1
 
 
 # ---------- fetching ----------
@@ -584,18 +661,26 @@ def main():
     all_manual = all(oa[k] is not None and ob[k] is not None for k in needed)
 
     ctx = {"teams": None, "year": season_year(), "def_ranks": {}, "mranks": {}, "own": {}}
-    if not all_manual:
-        try:
-            ctx["teams"] = load_teams()
-            if oa["def"] is None or ob["def"] is None:
-                ctx["def_ranks"] = defense_ranks()
-            if "v2" in versions:
-                ctx["mranks"], ctx["own"] = matchup_ranks(ctx["teams"], ctx["year"])
-        except Exception as e:
-            sys.exit(f"Couldn't reach ESPN ({e}). Check your connection, or pass every number by hand.")
+    with Status() as st:
+        if not all_manual:
+            try:
+                st.set("Loading the team list from ESPN")
+                ctx["teams"] = load_teams()
+                if oa["def"] is None or ob["def"] is None:
+                    st.set("Ranking all 32 defenses by points allowed")
+                    ctx["def_ranks"] = defense_ranks()
+                if "v2" in versions:
+                    st.set("Reading rushing and passing stats for all 32 teams")
+                    ctx["mranks"], ctx["own"] = matchup_ranks(ctx["teams"], ctx["year"])
+            except Exception as e:
+                st.stop()
+                sys.exit(f"Couldn't reach ESPN ({e}). Check your connection, or pass every number by hand.")
 
-    a = build_team("a", args.team_a, oa, ctx, versions)
-    b = build_team("b", args.team_b, ob, ctx, versions)
+        st.set(f"Checking {args.team_a}: QBs, injuries, kicker")
+        a = build_team("a", args.team_a, oa, ctx, versions)
+        st.set(f"Checking {args.team_b}: QBs, injuries, kicker")
+        b = build_team("b", args.team_b, ob, ctx, versions)
+        st.stop("Data ready" if not all_manual else None)
     if "v2" in versions:
         add_matchups(a, b)
     print_team(a, b, versions)
