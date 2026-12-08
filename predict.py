@@ -51,6 +51,7 @@ import json
 import math
 import os
 import re
+import shutil
 import sys
 import threading
 import time
@@ -200,6 +201,21 @@ class Status:
             sys.stderr.flush()
             self._width = 0
 
+    @staticmethod
+    def _fit(frame, text, slow, step, total):
+        """Build the line so it never wraps: a wrapped line can't be redrawn in place."""
+        width = max(20, shutil.get_terminal_size((80, 24)).columns - 1)
+        long_x = f"  - still waiting on ESPN ({step:.0f}s)" if slow else ""
+        short_x = f" - wait {step:.0f}s" if slow else ""
+        tail = f"  [{total:.0f}s]"
+        for extra, end in ((long_x, tail), (short_x, tail), (short_x, "")):
+            line = f"{frame} {text}{extra}{end}"
+            if len(line) <= width:
+                return line
+        # Still too long: trim the start of the text, so the count at the end stays visible.
+        room = max(1, width - len(f"{frame} ~{short_x}"))
+        return f"{frame} ~{text[-room:]}{short_x}"[:width]
+
     def _run(self):
         i = 0
         while not self._stop.wait(0.2):
@@ -208,8 +224,7 @@ class Status:
                 step = now - self.step_start
                 slow = step > self.SLOW
                 color = RED if slow else YELLOW
-                extra = f"  - still waiting on ESPN ({step:.0f}s)" if slow else ""
-                line = f"{self.FRAMES[i % 4]} {self.text}{extra}  [{now - self.start:.0f}s]"
+                line = self._fit(self.FRAMES[i % 4], self.text, slow, step, now - self.start)
                 pad = max(0, self._width - len(line))
                 sys.stderr.write(f"\r{color}{line}{RESET}{' ' * pad}")
                 sys.stderr.flush()
