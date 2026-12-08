@@ -120,6 +120,8 @@ ListItem.lean Label {{ color: {AMBER}; }}
 ListItem.toss Label {{ color: {RED}; }}
 ListItem.wrong Label {{ color: {RED}; }}
 ListItem.muted Label {{ color: {DIM}; }}
+ListItem.day {{ background: {BG}; }}
+ListItem.day Label {{ color: {DIM}; text-style: bold; }}
 ListItem.-highlight {{ background: {PHOSPHOR}; }}
 ListItem.-highlight Label {{ color: {BG}; text-style: bold; }}
 ListView:focus > ListItem.-highlight {{ background: {PHOSPHOR}; }}
@@ -265,6 +267,7 @@ class NFLApp(App):
         self.frame = 0
         self.sub = {k: v[0][0] for k, v in SUB_TABS.items()}
         self.week_rows, self.week_label, self.week_shown = [], None, []
+        self.week_items, self.week_requested = [], None
         self.games, self.ctx, self.neutral = [], None, False
         self.bt_out = {}
         self.tune_out = None
@@ -383,7 +386,7 @@ class NFLApp(App):
         if self.current != "game":
             return
         self.neutral = not self.neutral
-        self.set_mode("game", "NEUTRAL SITE - NO HOME BUMP" if self.neutral else "HOME FIELD ON", "live")
+        self.game_crumbs()
 
     def action_reload(self):
         key = self.current
@@ -463,9 +466,24 @@ class NFLApp(App):
             txt = "TUNED" if "v3" in predict.WEIGHTS else "NOT TUNED"
         self.query_one("#sb-count", Static).update(txt)
 
-    def set_mode(self, key, text, cls=""):
+    def set_mode(self, key, text, cls="", compact=None):
+        """Top info line of each tab: TODAY TUE 12/8 >> part >> part. Drops parts from the end to fit."""
         m = self.query_one(f"#mode-{key}", Static)
-        m.update(text)
+        now = datetime.datetime.now()
+        parts = [f"TODAY {now.strftime('%a').upper()} {now.month}/{now.day}"]
+        parts += text if isinstance(text, (list, tuple)) else [text]
+        width = (m.size.width or self.size.width or 80) - 2
+        # try: full parts wide-spaced, full parts tight, compact parts, then drop parts from the end
+        options = [(parts, "  >>  "), (parts, " >> ")]
+        if compact:
+            options.append((parts[:1] + list(compact), " >> "))
+        line = next((sep.join(p) for p, sep in options if len(sep.join(p)) <= width), None)
+        if line is None:
+            p = list(options[-1][0])
+            while len(p) > 2 and len(" >> ".join(p)) > width:
+                p.pop()
+            line = " >> ".join(p)
+        m.update(line)
         m.remove_class("live", "watch", "bad")
         if cls:
             m.add_class(cls)
@@ -483,7 +501,9 @@ class NFLApp(App):
     @work(thread=True, exclusive=True, group="week")
     def load_week(self, wk):
         self.call_from_thread(self.start_work, "Loading week" if wk else "Loading this week")
-        self.call_from_thread(self.set_mode, "week", "LOADING", "watch")
+        self.call_from_thread(self.set_mode, "week", [f"LOADING WEEK {wk}" if wk else "LOADING THIS WEEK"],
+                              "watch")
+        self.week_requested = wk
         try:
             rows, label, _ = weekmod.predict_week(wk, None, self.progress_cb())
         except weekmod.WeekError as e:
@@ -493,15 +513,38 @@ class NFLApp(App):
 
     def week_failed(self, msg):
         self.finish(f"CHECK: {msg}", bad=True)
-        self.set_mode("week", "OFFLINE", "bad")
+        self.set_mode("week", ["OFFLINE - CHECK CONNECTION"], "bad")
         self.query_one("#detail-week", Static).update(Text(msg, style=RED))
 
     def week_loaded(self, rows, label):
         self.week_rows, self.week_label = rows, label
         self.finish(f"Week {label}: {len(rows)} games")
-        self.set_mode("week", f"LIVE DATA - WEEK {label}", "live")
+        self.week_crumbs()
         self.fill_week_list()
         self.update_count()
+
+    def week_crumbs(self):
+        rows = self.week_rows
+        season = rows[0].get("season") if rows else None
+        which = f"WEEK {self.week_label}" + (" (THIS WEEK)" if self.week_requested is None else "")
+        times = sorted(weekmod.local_time(r["date"]) for r in rows if weekmod.local_time(r["date"]))
+        span = (f"{weekmod.day_label(rows[0]['date']).title()}" if not times else
+                f"{times[0].strftime('%a').upper()} {times[0].month}/{times[0].day} - "
+                f"{times[-1].strftime('%a').upper()} {times[-1].month}/{times[-1].day}")
+        done = sum(r.get("state") == "post" for r in rows)
+        live = sum(r.get("state") == "in" for r in rows)
+        left = len(rows) - done - live
+        counts = f"{done} PLAYED" + (f", {live} LIVE" if live else "") + f", {left} TO PLAY"
+        parts = [f"{season} SEASON" if season else "SEASON", which, span, counts]
+        short_span = (f"{times[0].month}/{times[0].day}-{times[-1].month}/{times[-1].day}" if times else "")
+        compact = [str(season or ""), f"WEEK {self.week_label}" + (" THIS WEEK" if self.week_requested is None else ""),
+                   short_span, f"{done}/{len(rows)} PLAYED"]
+        self.set_mode("week", parts, "live" if self.week_requested is None else "watch",
+                      compact=[c for c in compact if c])
+
+    def on_resize(self, event):
+        if self.week_rows:
+            self.week_crumbs()
 
     def fill_week_list(self):
         lv = self.query_one("#list-week", ListView)
@@ -512,11 +555,21 @@ class NFLApp(App):
         elif mode == "played":
             rows = [r for r in rows if weekmod.result_of(r)[0]]
         self.week_shown = rows
+        self.week_items = []
         lv.clear()
-        for r in rows:
+        last_day = None
+        for r in sorted(rows, key=lambda r: r.get("date") or ""):
+            day = weekmod.day_label(r["date"])
+            if day != last_day:
+                n = sum(weekmod.day_label(x["date"]) == day for x in rows)
+                lv.append(ListItem(Label(f"-- {day} ({n}) " + "-" * 30), classes="day", disabled=True))
+                self.week_items.append(("day", day))
+                last_day = day
             game = f"{r['away_short']} at {r['home_short']}"
             if "error" in r:
-                item = ListItem(Label(f"{game[:22]:<22} N/A"), classes="toss")
+                lv.append(ListItem(Label(f"{game[:22]:<22} N/A"), classes="toss"))
+                self.week_items.append(r)
+                continue
             else:
                 res, _ = weekmod.result_of(r)
                 cls, _ = strength(r["pct"])
@@ -526,6 +579,7 @@ class NFLApp(App):
                 item = ListItem(Label(f"{game[:22]:<22}{r['pct']:3.0f}%{mark}"),
                                 classes="wrong" if res == "wrong" else cls)
             lv.append(item)
+            self.week_items.append(r)
         if not rows and self.week_label is None:
             return  # still loading the first week - keep the loading message
         if not rows:
@@ -533,8 +587,9 @@ class NFLApp(App):
                 {"strong": "No 70%+ picks this week.", "played": "No games played yet."}.get(mode, "No games."),
                 style=DIM))
         else:
-            lv.index = 0
-            self.show_week_row(0)
+            first = next(i for i, it in enumerate(self.week_items) if isinstance(it, dict))
+            lv.index = first
+            self.show_week_row(first)
 
     @on(ListView.Highlighted, "#list-week")
     def week_highlight(self, event):
@@ -542,15 +597,17 @@ class NFLApp(App):
             self.show_week_row(event.list_view.index)
 
     def show_week_row(self, i):
-        if i >= len(self.week_shown):
+        if i >= len(self.week_items) or not isinstance(self.week_items[i], dict):
             return
-        r = self.week_shown[i]
+        r = self.week_items[i]
         d = self.query_one("#detail-week", Static)
         if "error" in r:
             d.update(Text(f"{r['away']} at {r['home']}\n\nNo prediction: {r['error']}", style=RED))
             return
         res, score = weekmod.result_of(r)
-        extra = Text(f"{weekmod.kickoff(r['date'])}" + ("   NEUTRAL SITE" if r["neutral"] else ""), style=DIM)
+        t = weekmod.local_time(r["date"])
+        when = f"{weekmod.day_label(r['date'])}, {t.strftime('%I:%M %p').lstrip('0')}" if t else "Time TBD"
+        extra = Text(f"WEEK {self.week_label}  {when}" + ("   NEUTRAL SITE" if r["neutral"] else ""), style=DIM)
         if res:
             extra.append(f"   FINAL {score}  ", style=PHOSPHOR)
             extra.append("RIGHT" if res == "right" else "WRONG", style=f"bold {PHOSPHOR if res == 'right' else RED}")
@@ -597,16 +654,22 @@ class NFLApp(App):
             lv.append(ListItem(Label(f"{game[:22]:<22}{pct:3.0f}%"), classes=strength(pct)[0]))
         lv.index = 0
         self.render_game_detail()
+        self.game_crumbs()
         self.update_count()
 
     @on(ListView.Highlighted, "#list-game")
     def game_highlight(self, event):
         self.render_game_detail()
 
+    def game_crumbs(self):
+        season = predict.season_year()
+        self.set_mode("game", [f"{season} SEASON", "NEUTRAL SITE (N)" if self.neutral else "HOME FIELD ON (N)",
+                               f"{len(self.games)} CHECKED"], "live")
+
     def render_game_detail(self):
         d = self.query_one("#detail-game", Static)
         if not self.games:
-            self.set_mode("game", "NEUTRAL SITE - NO HOME BUMP" if self.neutral else "HOME FIELD ON", "live")
+            self.game_crumbs()
             d.update(Text("Type the away team, ENTER, then the home team, ENTER.\n\n"
                           "Press / to jump to the boxes.\nPress N for a neutral-site game (London, Super Bowl).\n\n"
                           "Every game you check stays in the list on the left.", style=DIM))
@@ -643,7 +706,7 @@ class NFLApp(App):
             tag = "SAVED" if s in seasons else "NOT YET"
             lv.append(ListItem(Label(f"{s} season   {tag}"), classes="" if s in seasons else "muted"))
         self.bt_seasons = allseasons
-        self.set_mode("backtest", f"SAVED: {', '.join(seasons) or 'NONE'}", "live" if seasons else "")
+        self.set_mode("backtest", ["SAVED SEASONS: " + (", ".join(seasons) or "NONE")], "live" if seasons else "")
         if allseasons:
             lv.index = 0
         self.render_backtest_detail()
@@ -720,7 +783,8 @@ class NFLApp(App):
         lv.clear()
         lv.append(ListItem(Label("RUN THE TUNER")))
         tuned = "v3" in predict.WEIGHTS
-        self.set_mode("tune", "TUNED MIX IN USE" if tuned else "NOT TUNED YET", "live" if tuned else "watch")
+        self.set_mode("tune", ["TUNED MIX IN USE (v3)" if tuned else "NOT TUNED YET - USING v2"],
+                      "live" if tuned else "watch")
         lv.index = 0
         self.render_tune_detail()
 

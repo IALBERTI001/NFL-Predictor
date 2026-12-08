@@ -41,9 +41,23 @@ def week_schedule(week=None, season=None):
             "home_short": teams["home"]["team"].get("shortDisplayName") or teams["home"]["team"]["displayName"],
             "away_pts": teams["away"].get("score"), "home_pts": teams["home"].get("score"),
             "state": status.get("state", "pre"),   # pre / in / post
+            "season": (data.get("season") or {}).get("year") or season or season_year(),
         })
     label = (data.get("week") or {}).get("number") or week
     return games, label
+
+
+def local_time(iso):
+    try:
+        return datetime.datetime.fromisoformat(iso.replace("Z", "+00:00")).astimezone()
+    except (AttributeError, ValueError):
+        return None
+
+
+def day_label(iso):
+    """'THU DEC 10' in the viewer's local time."""
+    t = local_time(iso)
+    return f"{t.strftime('%a %b').upper()} {t.day}" if t else "DATE TBD"
 
 
 def kickoff(iso):
