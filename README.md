@@ -6,6 +6,9 @@ For-fun NFL win-chance formula. Two versions, shown side by side.
   Example: `python predict.py Texans Steelers`
 - `backtest.py` - test both versions on a whole season, week by week.
   Example: `python backtest.py --season 2026`
+- `tune.py` - tries thousands of weight mixes on every backtested season and saves
+  the best as `tuned_weights.json`. `predict.py` then shows a third version, "v3 tuned".
+  It also tunes on one season and tests on another it never saw, to check the gain is real.
 
 What goes in: starting QB and backup (with a new-starter penalty), defense rank,
 injuries, kicker from 40+ yards and punt return TDs, run and pass matchups

@@ -75,6 +75,22 @@ PR_TD_CAP = 2        # only the first 2 count (max +10)
 STARTER_PENALTY, BACKUP_PENALTY = 15, 5
 CURVE = 10  # bigger = flatter odds
 
+# Version 3 ("tuned") exists only after tune.py saves tuned_weights.json next to this file.
+# It has its own curve and home-bump size.
+CURVES = {"v1": CURVE, "v2": CURVE}
+HOME_SCALE = {"v1": 1.0, "v2": 1.0}
+MATCHUPS = {"v2", "v3"}  # versions that use the run/pass matchups
+LABELS = {"v1": "simple  ", "v2": "matchups", "v3": "tuned   "}
+TUNED_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tuned_weights.json")
+try:
+    with open(TUNED_FILE) as _f:
+        _t = json.load(_f)
+    WEIGHTS["v3"] = {k: float(v) for k, v in _t["weights"].items()}
+    CURVES["v3"] = float(_t["curve"])
+    HOME_SCALE["v3"] = float(_t["home_scale"])
+except (OSError, ValueError, KeyError, TypeError):
+    pass
+
 # Home field: points added to the home team's total. Home teams have won about 55%
 # of NFL games in recent seasons; with CURVE 10, a 2-point edge is worth 55% on its own.
 HOME_BONUS = 2.0  # used when the home team isn't in the loudness table
@@ -485,8 +501,8 @@ def matchup(my_offense_rank, their_defense_rank):
     return max(0.0, min(100.0, 50 + (rank_score(my_offense_rank) - rank_score(their_defense_rank)) / 2))
 
 
-def win_prob(a, b):
-    return 1 / (1 + math.exp(-(a - b) / CURVE))
+def win_prob(a, b, curve=CURVE):
+    return 1 / (1 + math.exp(-(a - b) / curve))
 
 
 def total(t, version):
@@ -585,7 +601,7 @@ def build_team(side, name, ov, ctx, versions):
     pr_tds = pr_tds or 0
 
     ranks = {}
-    if "v2" in versions:
+    if MATCHUPS & set(versions):
         for flag, key, what in (("rushoff", "rush_o", "rushing offense rank"),
                                 ("passoff", "pass_o", "passing offense rank"),
                                 ("rushdef", "rush_d", "run defense rank"),
@@ -627,7 +643,7 @@ def print_team(t, opp, versions):
     pct = f"{made / att:.0%}" if att else "no attempts"
     bump = f", +{PR_TD_BONUS * min(t['pr_tds'], PR_TD_CAP)} for {t['pr_tds']} punt return TD" if t["pr_tds"] else ""
     print(f"  Special tms  {color_score(t['k'])}   ({made:.0f}/{att:.0f} FGs from 40+, {pct}{bump})")
-    if "v2" in versions:
+    if MATCHUPS & set(versions):
         r, o = t["ranks"], opp["ranks"]
         print(f"  Run matchup  {color_score(t['run'])}   (#{r['rushoff']} rushing O vs #{o['rushdef']} run D)")
         if t["mobile"]:
@@ -643,8 +659,9 @@ def main():
     p = argparse.ArgumentParser(description="Predict an NFL matchup.")
     p.add_argument("team_a")
     p.add_argument("team_b")
-    p.add_argument("--model", choices=("v1", "v2", "both"), default="both",
-                   help="v1 = simple, v2 = with run/pass matchups, both = side by side (default)")
+    p.add_argument("--model", choices=("v1", "v2", "v3", "both"), default="both",
+                   help="v1 = simple, v2 = with run/pass matchups, v3 = tuned (after tune.py), "
+                        "both = every version side by side (default)")
     p.add_argument("--home", choices=("a", "b", "neutral"), default="b",
                    help="which team is at home: b (the second team, default), a, or neutral")
     for side in ("a", "b"):
@@ -666,13 +683,15 @@ def main():
         p.add_argument(f"--{side}-rushdef", type=int, help="run defense rank (1-32)")
         p.add_argument(f"--{side}-passdef", type=int, help="pass defense rank (1-32)")
     args = p.parse_args()
-    versions = ["v1", "v2"] if args.model == "both" else [args.model]
+    versions = [v for v in ("v1", "v2", "v3") if v in WEIGHTS] if args.model == "both" else [args.model]
+    if "v3" in versions and "v3" not in WEIGHTS:
+        sys.exit("No tuned version yet. Run tune.py first (menu: Tune the weights).")
 
     def ov(side):
         return {k: getattr(args, f"{side}_{k}") for k in FIELDS}
 
     oa, ob = ov("a"), ov("b")
-    needed = ["qb", "def", "starters", "fg40"] +(["rushoff", "passoff", "rushdef", "passdef"] if "v2" in versions else [])
+    needed = ["qb", "def", "starters", "fg40"] +(["rushoff", "passoff", "rushdef", "passdef"] if MATCHUPS & set(versions) else [])
     all_manual = all(oa[k] is not None and ob[k] is not None for k in needed)
 
     ctx = {"teams": None, "year": season_year(), "def_ranks": {}, "mranks": {}, "own": {}}
@@ -684,7 +703,7 @@ def main():
                 if oa["def"] is None or ob["def"] is None:
                     st.set("Ranking all 32 defenses by points allowed")
                     ctx["def_ranks"] = defense_ranks()
-                if "v2" in versions:
+                if MATCHUPS & set(versions):
                     st.set("Reading rushing and passing stats for all 32 teams")
                     ctx["mranks"], ctx["own"] = matchup_ranks(ctx["teams"], ctx["year"])
             except Exception as e:
@@ -696,7 +715,7 @@ def main():
         st.set(f"Checking {args.team_b}: QBs, injuries, kicker")
         b = build_team("b", args.team_b, ob, ctx, versions)
         st.stop("Data ready" if not all_manual else None)
-    if "v2" in versions:
+    if MATCHUPS & set(versions):
         add_matchups(a, b)
     print_team(a, b, versions)
     print_team(b, a, versions)
@@ -716,16 +735,16 @@ def main():
         print(f"\n{BOLD}Win chance{RESET}  ({host['name']} at home: {c}+{bump:.1f}{RESET}, {why})")
     results = {}
     for v in versions:
-        pa = win_prob(total(a, v) + home_a, total(b, v) + home_b) * 100
+        hs = HOME_SCALE.get(v, 1.0)
+        pa = win_prob(total(a, v) + home_a * hs, total(b, v) + home_b * hs, CURVES.get(v, CURVE)) * 100
         results[v] = pa
-        label = "simple  " if v == "v1" else "matchups"
-        print(f"  {v} {label}  {a['name']} {color_pct(pa)}  vs  {b['name']} {color_pct(100 - pa)}")
+        print(f"  {v} {LABELS[v]}  {a['name']} {color_pct(pa)}  vs  {b['name']} {color_pct(100 - pa)}")
 
-    if len(results) == 2:
-        gap = abs(results["v1"] - results["v2"])
-        same_pick = (results["v1"] > 50) == (results["v2"] > 50)
+    if len(results) >= 2:
+        gap = max(results.values()) - min(results.values())
+        same_pick = len({p > 50 for p in results.values()}) == 1
         if same_pick and gap < 10:
-            print(f"  {GREEN}Both versions agree (only {gap:.0f} points apart).{RESET}")
+            print(f"  {GREEN}All versions agree (only {gap:.0f} points apart).{RESET}")
         elif same_pick:
             print(f"  {YELLOW}Same favorite, but {gap:.0f} points apart - the run/pass matchups matter here.{RESET}")
         else:
