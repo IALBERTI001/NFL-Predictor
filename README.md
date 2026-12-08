@@ -4,6 +4,8 @@ For-fun NFL win-chance formula. Two versions, shown side by side.
 
 - `predict.py` - predict one game. Away team first, home team second.
   Example: `python predict.py Texans Steelers`
+- `week.py` - predicts every game of a week in one color-coded table, and marks
+  games already played right or wrong. Example: `python week.py` or `python week.py --week 15`
 - `backtest.py` - test both versions on a whole season, week by week.
   Example: `python backtest.py --season 2026`
 - `tune.py` - tries thousands of weight mixes on every backtested season and saves
