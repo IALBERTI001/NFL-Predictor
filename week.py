@@ -55,8 +55,9 @@ def kickoff(iso):
 
 
 def pick_color(p):
-    """p = win chance of the favorite, 50-100."""
-    return GREEN if p >= 65 else YELLOW if p >= 55 else RED
+    """p = win chance of the favorite, 50-100.
+    Backtest (2025-26, fair test): 70%+ picks won ~77%, 60-69% picks ~70%, under 60% barely beat a coin flip."""
+    return GREEN if p >= 70 else YELLOW if p >= 60 else RED
 
 
 def main():
@@ -115,8 +116,8 @@ def main():
 
     # ---------- table ----------
     print(f"\n{BOLD}Week {label} predictions{RESET}  ({version} {LABELS[version].strip()})")
-    print(f"  {GREEN}green{RESET} = strong pick (65%+)   {YELLOW}yellow{RESET} = lean (55-64%)   "
-          f"{RED}red{RESET} = toss-up (under 55%)\n")
+    print(f"  {GREEN}green{RESET} = strong pick (70%+)   {YELLOW}yellow{RESET} = lean (60-69%)   "
+          f"{RED}red{RESET} = toss-up (under 60%)\n")
     width = max(len(f"{r['away_short']} at {r['home_short']}") for r in rows) + 2
     right = played = 0
     for r in rows:

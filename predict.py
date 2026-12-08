@@ -156,7 +156,8 @@ def color_score(v, good=70, bad=40):
 
 
 def color_pct(p):
-    c = GREEN if p > 55 else RED if p < 45 else YELLOW
+    """Green = strong pick (70%+), red = strong underdog (30% or less), yellow = in between."""
+    c = GREEN if p >= 70 else RED if p <= 30 else YELLOW
     return f"{c}{p:3.0f}%{RESET}"
 
 
