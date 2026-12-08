@@ -146,7 +146,7 @@ CORE = "https://sports.core.api.espn.com/v2/sports/football/leagues/nfl"
 GREEN, YELLOW, RED, BOLD, RESET = "\033[92m", "\033[93m", "\033[91m", "\033[1m", "\033[0m"
 if os.name == "nt":
     os.system("")  # turns on color codes in the Windows console
-if not sys.stdout.isatty():
+if not sys.stdout.isatty() and not os.environ.get("NFL_FORCE_COLOR"):
     GREEN = YELLOW = RED = BOLD = RESET = ""
 
 
@@ -615,7 +615,7 @@ def build_team(side, name, ov, ctx, versions):
                 need(side, flag, what, tname)
             ranks[flag] = r
 
-    return dict(name=tname, rating=rating, rank=drank, starters=st, backups=bk, notes=notes,
+    return dict(name=tname, abbr=t.get("abbreviation"), rating=rating, rank=drank, starters=st, backups=bk, notes=notes,
                 s_name=s_name, s_rating=s_rating, b_name=b_name, b_rating=b_rating, status=status,
                 fg=fg, pr_tds=pr_tds, k=kicker_score(*fg, pr_tds), starts=starts, penalty=penalty,
                 qb_rush=qb_rush,
@@ -655,6 +655,47 @@ def print_team(t, opp, versions):
         print(f"  {BOLD}Total {v}     {color_score(total(t, v))}{RESET}")
     for n in t["notes"]:
         print(f"  {YELLOW}note: {n}{RESET}")
+
+
+def resolve_versions(model="best"):
+    if model == "best":
+        return ["v3" if "v3" in WEIGHTS else "v2"]
+    if model == "all":
+        return [v for v in ("v1", "v2", "v3") if v in WEIGHTS]
+    return [model]
+
+
+def predict_game(away, home, neutral=False, model="best", ctx=None, progress=None):
+    """Predict one game with live ESPN data. Returns a dict with both team breakdowns
+    (a = away, b = home), the home bump, and the away team's win chance per version.
+    ctx can be passed back in to reuse league-wide data between games (it is returned too).
+    Raises SystemExit with a user-facing message when data is missing."""
+    progress = progress or (lambda text: None)
+    versions = resolve_versions(model)
+    none = {k: None for k in FIELDS}
+    if ctx is None or not ctx.get("teams") or (MATCHUPS & set(versions) and not ctx.get("mranks")):
+        ctx = {"teams": None, "year": season_year(), "def_ranks": {}, "mranks": {}, "own": {}}
+        try:
+            progress("Loading the team list from ESPN")
+            ctx["teams"] = load_teams()
+            progress("Ranking all 32 defenses by points allowed")
+            ctx["def_ranks"] = defense_ranks()
+            if MATCHUPS & set(versions):
+                progress("Reading rushing and passing stats for all 32 teams")
+                ctx["mranks"], ctx["own"] = matchup_ranks(ctx["teams"], ctx["year"])
+        except Exception as e:
+            raise SystemExit(f"Couldn't reach ESPN ({e}). Check your connection and try again.")
+    progress(f"Checking {away}: QBs, injuries, kicker")
+    a = build_team("a", away, none, ctx, versions)
+    progress(f"Checking {home}: QBs, injuries, kicker")
+    b = build_team("b", home, none, ctx, versions)
+    if MATCHUPS & set(versions):
+        add_matchups(a, b)
+    bump, loud = (0.0, None) if neutral else home_bonus(b["name"])
+    results = {v: win_prob(total(a, v), total(b, v) + bump * HOME_SCALE.get(v, 1.0), CURVES.get(v, CURVE)) * 100
+               for v in versions}
+    return {"a": a, "b": b, "bump": bump, "loud": loud, "neutral": neutral,
+            "versions": versions, "results": results, "ctx": ctx}
 
 
 def main():

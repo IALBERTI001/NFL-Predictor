@@ -60,58 +60,85 @@ def pick_color(p):
     return GREEN if p >= 70 else YELLOW if p >= 60 else RED
 
 
+class WeekError(Exception):
+    """A whole-week problem (no schedule, ESPN unreachable). Message is user-facing."""
+
+
+def predict_week(week=None, season=None, progress=None):
+    """Predict every game of a week. Returns (rows, week_label, version).
+
+    progress(text) is called at every step. Each row is the schedule entry plus
+    pick, pct, notes and the two team breakdowns (a = away, b = home), or an
+    'error' string when that one game couldn't be predicted.
+    """
+    progress = progress or (lambda text: None)
+    version = "v3" if "v3" in WEIGHTS else "v2"
+    versions = [version]
+    none = {k: None for k in FIELDS}
+    ctx = {"teams": None, "year": season or season_year(), "def_ranks": {}, "mranks": {}, "own": {}}
+    try:
+        progress("Getting the schedule from ESPN")
+        games, label = week_schedule(week, season)
+        if not games:
+            raise WeekError("No games found for that week.")
+        progress("Loading the team list")
+        ctx["teams"] = load_teams()
+        progress("Ranking all 32 defenses by points allowed")
+        ctx["def_ranks"] = defense_ranks()
+        if MATCHUPS & set(versions):
+            progress("Reading rushing and passing stats for all 32 teams")
+            ctx["mranks"], ctx["own"] = matchup_ranks(ctx["teams"], ctx["year"])
+    except WeekError:
+        raise
+    except Exception as e:
+        raise WeekError(f"Couldn't reach ESPN ({e}). Check your connection and try again.")
+
+    rows = []
+    for n, g in enumerate(games, 1):
+        progress(f"Game {n}/{len(games)}: {g['away_short']} at {g['home_short']}")
+        row = dict(g)
+        try:
+            a = build_team("a", g["away"], none, ctx, versions)
+            b = build_team("b", g["home"], none, ctx, versions)
+            if MATCHUPS & set(versions):
+                add_matchups(a, b)
+            hs = HOME_SCALE.get(version, 1.0)
+            bump = 0.0 if g["neutral"] else home_bonus(b["name"])[0] * hs
+            pa = win_prob(total(a, version), total(b, version) + bump, CURVES.get(version, CURVE)) * 100
+            row["pick"], row["pct"] = (g["away_short"], pa) if pa > 50 else (g["home_short"], 100 - pa)
+            row["away_pct"], row["a"], row["b"], row["bump"] = pa, a, b, bump
+            row["notes"] = [f"{t['name'].split()[-1]}: new starter {t['s_name']} "
+                            f"({t['starts']} starts, -{t['penalty']} rating)"
+                            for t in (a, b) if t.get("penalty")]
+            row["notes"] += [f"{t['name'].split()[-1]}: starting QB {t['status']}"
+                             for t in (a, b) if t.get("status") not in (None, "healthy")]
+        except SystemExit as e:
+            row["error"] = str(e)
+        rows.append(row)
+    return rows, label, version
+
+
+def result_of(row):
+    """'right' / 'wrong' / None for a finished game, plus the final score text."""
+    if row.get("state") != "post" or row.get("away_pts") is None or "pick" not in row:
+        return None, ""
+    ap, hp = int(row["away_pts"]), int(row["home_pts"])
+    winner = row["away_short"] if ap > hp else row["home_short"] if hp > ap else None
+    return ("right" if winner == row["pick"] else "wrong"), f"{ap}-{hp}"
+
+
 def main():
     p = argparse.ArgumentParser(description="Predict every game of an NFL week.")
     p.add_argument("--week", type=int, help="week number (default: this week)")
     p.add_argument("--season", type=int, help="season year (default: this season)")
     args = p.parse_args()
 
-    version = "v3" if "v3" in WEIGHTS else "v2"
-    versions = [version]
-    none = {k: None for k in FIELDS}
-    ctx = {"teams": None, "year": args.season or season_year(), "def_ranks": {}, "mranks": {}, "own": {}}
-
-    rows = []
     with Status() as st:
         try:
-            st.set("Getting the schedule from ESPN")
-            games, label = week_schedule(args.week, args.season)
-            if not games:
-                st.stop()
-                sys.exit("No games found for that week.")
-            st.set("Loading the team list")
-            ctx["teams"] = load_teams()
-            st.set("Ranking all 32 defenses by points allowed")
-            ctx["def_ranks"] = defense_ranks()
-            if MATCHUPS & set(versions):
-                st.set("Reading rushing and passing stats for all 32 teams")
-                ctx["mranks"], ctx["own"] = matchup_ranks(ctx["teams"], ctx["year"])
-        except SystemExit:
-            raise
-        except Exception as e:
+            rows, label, version = predict_week(args.week, args.season, st.set)
+        except WeekError as e:
             st.stop()
-            sys.exit(f"Couldn't reach ESPN ({e}). Check your connection and try again.")
-
-        for n, g in enumerate(games, 1):
-            st.set(f"Game {n}/{len(games)}: {g['away_short']} at {g['home_short']}")
-            row = dict(g)
-            try:
-                a = build_team("a", g["away"], none, ctx, versions)
-                b = build_team("b", g["home"], none, ctx, versions)
-                if MATCHUPS & set(versions):
-                    add_matchups(a, b)
-                hs = HOME_SCALE.get(version, 1.0)
-                bump = 0.0 if g["neutral"] else home_bonus(b["name"])[0] * hs
-                pa = win_prob(total(a, version), total(b, version) + bump, CURVES.get(version, CURVE)) * 100
-                row["pick"], row["pct"] = (g["away_short"], pa) if pa > 50 else (g["home_short"], 100 - pa)
-                row["notes"] = [f"{t['name'].split()[-1]}: new starter {t['s_name']} "
-                                f"({t['starts']} starts, -{t['penalty']} rating)"
-                                for t in (a, b) if t.get("penalty")]
-                row["notes"] += [f"{t['name'].split()[-1]}: starting QB {t['status']}"
-                                 for t in (a, b) if t.get("status") not in (None, "healthy")]
-            except SystemExit as e:
-                row["error"] = str(e)
-            rows.append(row)
+            sys.exit(str(e))
         st.stop(f"Predicted {len(rows)} games")
 
     # ---------- table ----------
@@ -128,14 +155,12 @@ def main():
             continue
         c = pick_color(r["pct"])
         line = f"  {when} {game} {c}{r['pick']} {r['pct']:.0f}%{RESET}"
-        if r["state"] == "post" and r["away_pts"] is not None:
-            ap, hp = int(r["away_pts"]), int(r["home_pts"])
-            winner = r["away_short"] if ap > hp else r["home_short"] if hp > ap else None
+        res, score = result_of(r)
+        if res:
             played += 1
-            ok = winner == r["pick"]
-            right += ok
-            mark = f"{GREEN}right{RESET}" if ok else f"{RED}wrong{RESET}"
-            line += f"   final {ap}-{hp}  {mark}"
+            right += res == "right"
+            mark = f"{GREEN}right{RESET}" if res == "right" else f"{RED}wrong{RESET}"
+            line += f"   final {score}  {mark}"
         elif r["state"] == "in":
             line += f"   {YELLOW}playing now{RESET}"
         if r["neutral"]:

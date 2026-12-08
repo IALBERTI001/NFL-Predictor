@@ -162,32 +162,41 @@ def main():
                                evaluate(seasons[test], *current("v2"))))
         st.stop(f"Tried {len(list(all_mixes())) * len(CURVES) * len(HOME_SCALES)} mixes")
 
-    # ---- report ----
-    print(f"\n{BOLD}Tuning on {len(all_rows)} games ({', '.join(seasons)}){RESET}")
-    print(f"  (health {FIXED['h']:.0%} and kicker {FIXED['k']:.0%} kept fixed - not testable)\n")
-    print("  version        correct   confidence   mix")
+    # ---- report (kept under 40 columns so it never wraps) ----
+    print(f"{BOLD}TUNED ON {len(all_rows)} GAMES{RESET} ({', '.join(seasons)})")
+    print(f"(health {FIXED['h']:.0%} and kicker {FIXED['k']:.0%} fixed)\n")
+    print("            correct  confidence")
     for v in ("v1", "v2"):
         acc, brier = evaluate(all_rows, *current(v))
-        print(f"  {v} now        {acc:6.1%}      {brier:.3f}     {mix_text(current(v)[0])}")
+        print(f"{v} now      {acc:6.1%}   {brier:.3f}")
+        print(f"   {mix_text(current(v)[0])}")
     c, word = verdict(best["acc"], best["brier"], *evaluate(all_rows, *current("v2")))
-    print(f"  {c}v3 tuned      {best['acc']:6.1%}      {best['brier']:.3f}     {mix_text(best['w'])}{RESET}")
-    print(f"     curve {best['curve']}, home bump x{best['home_scale']}")
+    print(f"{c}v3 tuned    {best['acc']:6.1%}   {best['brier']:.3f}{RESET}")
+    print(f"{c}   {mix_text(best['w'])}{RESET}")
+    print(f"   curve {best['curve']}, home bump x{best['home_scale']}")
 
     if checks:
-        print(f"\n{BOLD}Fair test: tune on the other season(s), test on one it never saw{RESET}")
+        print(f"\n{BOLD}FAIR TEST{RESET}")
+        print("tune on one season, test on")
+        print("another it never saw")
         wins = 0
         for test, b, (acc, brier), (acc2, brier2) in checks:
             c, word = verdict(acc, brier, acc2, brier2)
             wins += word == "better"
-            print(f"  {test}: tuned {acc:.1%} / {brier:.3f}   vs v2 {acc2:.1%} / {brier2:.3f}   {c}{word}{RESET}")
+            print(f"{test}: tuned {acc:5.1%}  {brier:.3f}")
+            print(f"      v2    {acc2:5.1%}  {brier2:.3f}  {c}{word}{RESET}")
         if wins == len(checks):
-            print(f"  {GREEN}The tuned mix holds up on unseen seasons - the gain looks real.{RESET}")
+            print(f"{GREEN}Holds up on unseen seasons.{RESET}")
+            print(f"{GREEN}The gain looks real.{RESET}")
         elif wins:
-            print(f"  {YELLOW}Mixed result - the gain may be partly luck. More seasons would settle it.{RESET}")
+            print(f"{YELLOW}Mixed result - may be partly luck.{RESET}")
+            print(f"{YELLOW}More seasons would settle it.{RESET}")
         else:
-            print(f"  {RED}No gain on unseen seasons - the tuned mix mostly fits old games. Keep using v2.{RESET}")
+            print(f"{RED}No gain on unseen seasons.{RESET}")
+            print(f"{RED}Keep using v2.{RESET}")
     else:
-        print(f"\n  {YELLOW}Only one season saved, so there's no fair test yet. Backtest another season too.{RESET}")
+        print(f"\n{YELLOW}Only one season saved: no fair{RESET}")
+        print(f"{YELLOW}test yet. Backtest another season.{RESET}")
 
     if not args.no_save:
         out = {"weights": {**best["w"], **FIXED}, "curve": best["curve"], "home_scale": best["home_scale"],
@@ -195,7 +204,8 @@ def main():
                "accuracy": round(best["acc"], 4), "confidence": round(best["brier"], 4)}
         with open(OUT_FILE, "w") as f:
             json.dump(out, f, indent=2)
-        print(f"\n  {GREEN}Saved to {OUT_FILE}. Predictions now show it as 'v3 tuned'.{RESET}")
+        print(f"\n{GREEN}Saved. Predictions now use{RESET}")
+        print(f"{GREEN}this mix as 'v3 tuned'.{RESET}")
     print()
 
 

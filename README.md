@@ -1,5 +1,10 @@
 # NFL Predictor
 
+**Start here:** `python tui.py` - full-screen app in a retro green terminal style.
+Tabs: WEEK (every game, list + breakdown), GAME (any matchup), BACKTEST, TUNE.
+Keys: 1-4 or arrows for tabs, Tab for sub-tabs, Enter to run, / to type, ? for help, Q to quit.
+Needs Textual: `pip install -r requirements.txt`. The scripts below work without it.
+
 For-fun NFL win-chance formula. Two versions, shown side by side.
 
 - `predict.py` - predict one game. Away team first, home team second.

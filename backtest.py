@@ -118,17 +118,23 @@ def load_season(season, last_week, st):
         key = f"week{week}"
         if key not in cache:
             st.set(f"Week {week}: getting the schedule")
-            wk = week_games(season, week)
-            if not wk:
-                continue  # week not played yet
-            done = 0
-            st.set(f"Week {week}: box scores 0/{len(wk)}")
-            with ThreadPoolExecutor(max_workers=8) as pool:
-                futures = {pool.submit(box_stats, g["id"]): g for g in wk}
-                for fut in as_completed(futures):
-                    futures[fut]["box"] = fut.result()
-                    done += 1
-                    st.set(f"Week {week}: box scores {done}/{len(wk)}")
+            try:
+                wk = week_games(season, week)
+                if not wk:
+                    continue  # week not played yet
+                done = 0
+                st.set(f"Week {week}: box scores 0/{len(wk)}")
+                with ThreadPoolExecutor(max_workers=8) as pool:
+                    futures = {pool.submit(box_stats, g["id"]): g for g in wk}
+                    for fut in as_completed(futures):
+                        futures[fut]["box"] = fut.result()
+                        done += 1
+                        st.set(f"Week {week}: box scores {done}/{len(wk)}")
+            except Exception:
+                if not games:
+                    raise
+                st.log(f"  Couldn't download week {week} - using the {len(cache)} saved weeks", YELLOW)
+                break
             cache[key] = wk
             with open(cache_file, "w") as f:
                 json.dump(cache, f)
@@ -192,8 +198,8 @@ def team_profile(tid, tot, ranks):
 
 # ---------- grading ----------
 def grade(games, start_week):
-    results = {v: {"right": 0, "n": 0, "brier": 0.0} for v in WEIGHTS}
-    weekly = defaultdict(lambda: {v: [0, 0] for v in WEIGHTS})
+    results = {v: {"right": 0, "n": 0, "brier": 0.0} for v in ("v1", "v2")}
+    weekly = defaultdict(lambda: {v: [0, 0] for v in ("v1", "v2")})
     weeks = sorted({g["week"] for g in games if g["week"] >= start_week})
     for week in weeks:
         tot, ranks = ranks_before(games, week)
@@ -209,7 +215,7 @@ def grade(games, start_week):
             A["run"] = matchup(A["ranks"]["rushoff"], H["ranks"]["rushdef"])
             A["pass"] = matchup(A["ranks"]["passoff"], H["ranks"]["passdef"])
             home_won = g["home_pts"] > g["away_pts"]
-            for v in WEIGHTS:
+            for v in ("v1", "v2"):
                 p = win_prob(total(H, v) + home_bonus(g["home_name"])[0], total(A, v))
                 right = (p > 0.5) == home_won
                 r = results[v]
@@ -226,18 +232,20 @@ def pct_color(p):
 
 
 def report(results, weekly, season, start_week):
-    print(f"\n{BOLD}Backtest: {season} season, weeks {start_week}+{RESET}")
-    print("  (health set to 100 for every team - no past injury data)\n")
-    print("  week   v1 simple    v2 matchups")
+    """Kept under 40 columns wide so it never wraps, even in the app's detail panel."""
+    print(f"{BOLD}BACKTEST {season}, WEEKS {start_week}+{RESET}")
+    print("(no past injury data:")
+    print(" every team at full health)\n")
+    print("week   v1 simple   v2 matchups")
     for week in sorted(weekly):
         cells = []
-        for v in WEIGHTS:
+        for v in ("v1", "v2"):
             right, n = weekly[week][v]
             p = right / n * 100 if n else 0
             cells.append(f"{pct_color(p)}{right:2d}/{n:<2d} {p:3.0f}%{RESET}")
-        print(f"  {week:>4}   {cells[0]}   {cells[1]}")
+        print(f"{week:>4}   {cells[0]}   {cells[1]}")
 
-    print(f"\n{BOLD}Overall{RESET}")
+    print(f"\n{BOLD}OVERALL{RESET}       correct  confidence")
     best = None
     for v, label in (("v1", "simple  "), ("v2", "matchups")):
         r = results[v]
@@ -245,19 +253,21 @@ def report(results, weekly, season, start_week):
             continue
         acc = r["right"] / r["n"] * 100
         brier = r["brier"] / r["n"]
-        print(f"  {v} {label}  {pct_color(acc)}{r['right']}/{r['n']} correct = {acc:.1f}%{RESET}"
-              f"   confidence score {brier:.3f} (lower is better, coin flip = 0.250)")
+        print(f"{v} {label}   {pct_color(acc)}{acc:5.1f}%{RESET}   {brier:.3f}")
+        print(f"   {r['right']}/{r['n']} games")
         if best is None or acc > best[1]:
             best = (v, acc)
     if results["v1"]["n"]:
         a1 = results["v1"]["right"] / results["v1"]["n"] * 100
         a2 = results["v2"]["right"] / results["v2"]["n"] * 100
         if abs(a1 - a2) < 2:
-            print(f"  {YELLOW}The two versions are basically tied.{RESET}")
+            print(f"{YELLOW}The two are basically tied.{RESET}")
         else:
-            print(f"  {GREEN}{best[0]} picked more winners.{RESET}")
-    print("\n  For scale: picking the home team every time usually lands around 55%,"
-          "\n  and the betting favorite usually wins about 65-68% of games.\n")
+            print(f"{GREEN}{best[0]} picked more winners.{RESET}")
+    print("\nConfidence: lower is better.")
+    print("A coin flip scores 0.250.")
+    print("\nFor scale: home team every time")
+    print("wins ~55%. Betting favorite ~65-68%.\n")
 
 
 def main():
