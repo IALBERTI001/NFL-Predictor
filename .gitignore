@@ -1,3 +1,5 @@
 __pycache__/
 nfl_cache_*.json
 tuned_weights.json
+research/data/
+research/rows.json

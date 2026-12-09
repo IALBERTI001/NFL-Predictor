@@ -7,9 +7,9 @@ Usage:
     python week.py --week 15             # another week of this season
     python week.py --week 3 --season 2025
 
-Uses the best version (tuned v3 if tune.py has run, else v2), with the same
-inputs as predict.py: today's starting QB and backup, injuries, kicker,
-run/pass matchups, mobile QB bonus and the stadium home bump.
+Uses the best version (v4 power), with the same inputs as predict.py:
+today's starting QB (blended with last season), point differential (blended
+with last season), injuries, run matchup and the stadium home bump.
 Games already played show the final score and whether the pick was right.
 """
 
@@ -18,8 +18,8 @@ import datetime
 import sys
 
 from predict import (GREEN, YELLOW, RED, BOLD, RESET, FIELDS, CURVE, CURVES, HOME_SCALE, LABELS,
-                     MATCHUPS, WEIGHTS, SITE, Status, add_matchups, build_team, defense_ranks,
-                     get, home_bonus, load_teams, matchup_ranks, season_year, total, win_prob)
+                     MATCHUPS, SITE, Status, add_matchups, best_version, build_team, get, home_bonus,
+                     load_context, season_year, total, win_prob)
 
 
 def week_schedule(week=None, season=None):
@@ -70,7 +70,8 @@ def kickoff(iso):
 
 def pick_color(p):
     """p = win chance of the favorite, 50-100.
-    Backtest (2025-26, fair test): 70%+ picks won ~77%, 60-69% picks ~70%, under 60% barely beat a coin flip."""
+    v4 on 2017-2026 games it wasn't fitted on: 80%+ picks won 82%, 70-79% won 73%,
+    60-69% won 65%, under 60% won 55% (barely better than a coin flip)."""
     return GREEN if p >= 70 else YELLOW if p >= 60 else RED
 
 
@@ -86,22 +87,15 @@ def predict_week(week=None, season=None, progress=None):
     'error' string when that one game couldn't be predicted.
     """
     progress = progress or (lambda text: None)
-    version = "v3" if "v3" in WEIGHTS else "v2"
+    version = best_version()
     versions = [version]
     none = {k: None for k in FIELDS}
-    ctx = {"teams": None, "year": season or season_year(), "def_ranks": {}, "mranks": {}, "own": {}}
     try:
         progress("Getting the schedule from ESPN")
         games, label = week_schedule(week, season)
         if not games:
             raise WeekError("No games found for that week.")
-        progress("Loading the team list")
-        ctx["teams"] = load_teams()
-        progress("Ranking all 32 defenses by points allowed")
-        ctx["def_ranks"] = defense_ranks()
-        if MATCHUPS & set(versions):
-            progress("Reading rushing and passing stats for all 32 teams")
-            ctx["mranks"], ctx["own"] = matchup_ranks(ctx["teams"], ctx["year"])
+        ctx = load_context(versions, progress, year=season or season_year())
     except WeekError:
         raise
     except Exception as e:

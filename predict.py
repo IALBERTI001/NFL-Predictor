@@ -3,7 +3,7 @@
 NFL matchup predictor (CLI) - two formula versions, shown side by side.
 
 Usage:
-    python predict.py Texans Steelers                 # away team first, home team second (best version)
+    python predict.py Texans Steelers                 # away team first, home team second (best version = v4)
     python predict.py Texans Steelers --model all     # every version side by side
     python predict.py Chiefs Bills --home neutral     # e.g. an overseas or Super Bowl game
     python predict.py Texans Steelers --model v2      # one specific version
@@ -35,6 +35,16 @@ VERSION 2 (matchups)
     17th-32nd adds up to +10 to the run matchup (full bonus at 50 yds/game vs the 32nd run D).
     Override with --a-qb-rush 45.
 
+VERSION 4 (power) - the default. Tested on 2,093 past games (2017-2026), see research/.
+    45% QB    = like above, but blended with LAST season's rating (last season counts
+                like 150 passes), so a few bad games early on don't sink a good QB
+    40% Power = point differential per game, this season blended with 80% of last
+                season's (last season counts like 8 games). 50 = average, +1 pt/game = +2.5
+    10% Health, 5% Run matchup
+    Win chance uses a flatter curve (14) and a bigger home bump (x1.75).
+    Works from week 1, because it leans on last season until this season has games.
+    Override with --a-pd (this season's point differential per game, no blend).
+
 HOME FIELD: +1 to +3 to the home team's total, scaled by how loud its stadium is
     (2026 loudness index from Commercial Acoustics). The average, +2, is worth about 55% on its own.
     Use --home a / b / neutral.
@@ -63,7 +73,21 @@ from concurrent.futures import ThreadPoolExecutor
 WEIGHTS = {
     "v1": {"qb": 0.35, "d": 0.30, "h": 0.25, "k": 0.10},
     "v2": {"qb": 0.25, "d": 0.15, "h": 0.20, "run": 0.15, "pass": 0.15, "k": 0.10},
+    # v4: fitted on 2013-2026 games, checked season by season on games it was not fitted on
+    # (research/history.py). Kicker, defense rank and pass matchup added nothing once
+    # power and QB were in, so they are left out.
+    "v4": {"qb4": 0.45, "pow": 0.40, "h": 0.10, "run": 0.05},
 }
+BEST = "v4"  # the version predict.py, week.py and the app use by default
+
+# Power (v4): point differential per game, pulled toward last season early on.
+POWER_PRIOR_GAMES = 8     # last season counts like this many games of this season
+POWER_PRIOR_SHARE = 0.8   # ...at 80% strength (teams drift back toward average)
+POWER_SCALE = 2.5         # power score = 50 + 2.5 x blended points per game
+
+# QB with last season (v4): last season's passer rating counts like 150 passes this season.
+QB_PRIOR_ATTEMPTS = 150
+QB_PRIOR_MIN = 100        # last season needs this many passes to count
 
 # Kicker: field goals from 40+ yards. Small samples are pulled toward the league
 # norm (~75%) as if he'd also gone 75% on 5 extra kicks. 50% -> 0, 75% -> 50, 100% -> 100.
@@ -78,10 +102,11 @@ CURVE = 10  # bigger = flatter odds
 
 # Version 3 ("tuned") exists only after tune.py saves tuned_weights.json next to this file.
 # It has its own curve and home-bump size.
-CURVES = {"v1": CURVE, "v2": CURVE}
-HOME_SCALE = {"v1": 1.0, "v2": 1.0}
-MATCHUPS = {"v2", "v3"}  # versions that use the run/pass matchups
-LABELS = {"v1": "simple  ", "v2": "matchups", "v3": "tuned   "}
+CURVES = {"v1": CURVE, "v2": CURVE, "v4": 14.0}
+HOME_SCALE = {"v1": 1.0, "v2": 1.0, "v4": 1.75}
+MATCHUPS = {"v2", "v3", "v4"}  # versions that use the run/pass matchups
+POWER = {"v4"}                 # versions that use power and last season's numbers
+LABELS = {"v1": "simple  ", "v2": "matchups", "v3": "tuned   ", "v4": "power   "}
 TUNED_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tuned_weights.json")
 try:
     with open(TUNED_FILE) as _f:
@@ -298,18 +323,18 @@ def rank(values, low_is_good):
     return {tid: i + 1 for i, tid in enumerate(order)}
 
 
-def defense_ranks():
-    """Rank all teams by points allowed per game (1 = stingiest)."""
-    data = get(STANDINGS)
-    ppg = {}
+def standings_records(year=None):
+    """{team_id: (games, points for, points against)} from ESPN's standings.
+    year=None is this season; a year gives that past season."""
+    data = get(STANDINGS + (f"?season={year}" if year else ""))
+    rec = {}
 
     def walk(node):
         if isinstance(node, dict):
             for e in node.get("entries", []) or []:
                 stats = {s.get("name"): s.get("value", 0) for s in e.get("stats", [])}
                 games = sum(stats.get(k, 0) or 0 for k in ("wins", "losses", "ties"))
-                if games:
-                    ppg[str(e["team"]["id"])] = stats.get("pointsAgainst", 0) / games
+                rec[str(e["team"]["id"])] = (games, stats.get("pointsFor", 0) or 0, stats.get("pointsAgainst", 0) or 0)
             for v in node.values():
                 walk(v)
         elif isinstance(node, list):
@@ -317,7 +342,28 @@ def defense_ranks():
                 walk(v)
 
     walk(data)
-    return rank(ppg, low_is_good=True)
+    return rec
+
+
+def defense_ranks(records=None):
+    """Rank all teams by points allowed per game (1 = stingiest)."""
+    records = records if records is not None else standings_records()
+    return rank({t: pa / g for t, (g, pf, pa) in records.items() if g}, low_is_good=True)
+
+
+def blended_pd(cur, prev):
+    """Point differential per game, this season blended with last season.
+    cur/prev = (games, points for, points against) or None. Returns (blend, this season, last season)."""
+    g = cur[0] if cur else 0
+    now = (cur[1] - cur[2]) / g if g else None
+    last = (prev[1] - prev[2]) / prev[0] if prev and prev[0] else None
+    k = POWER_PRIOR_GAMES
+    blend = ((now or 0.0) * g + POWER_PRIOR_SHARE * (last or 0.0) * k) / (g + k)
+    return blend, now, last
+
+
+def power_score(pd_per_game):
+    return max(0.0, min(100.0, 50 + POWER_SCALE * pd_per_game))
 
 
 def stat_lookup(data):
@@ -389,6 +435,23 @@ def depth_chart(team_id, year):
                     qbs.append((order or 99, aid))
     qbs = [aid for _, aid in sorted(qbs)]
     return ids, list(dict.fromkeys(qbs))
+
+
+def athlete_rating(aid, year):
+    """(passer rating or None, pass attempts) for one season. Used for last season's QB rating."""
+    stats = stat_lookup(get(f"{CORE}/seasons/{year}/types/2/athletes/{aid}/statistics"))
+    return passer_rating(stats), stats.get(("passing", "passingAttempts")) or 0
+
+
+def qb_with_last_season(now, att, last):
+    """v4 QB rating: this season's rating blended with last season's (counts like 150 passes).
+    now = this season's rating or None, att = passes this season, last = (rating, attempts) or None.
+    Returns None when last season can't help (then v4 uses the normal rating)."""
+    if not last or last[0] is None or last[1] < QB_PRIOR_MIN:
+        return None
+    if now is None or not att:
+        return last[0]
+    return (now * att + last[0] * QB_PRIOR_ATTEMPTS) / (att + QB_PRIOR_ATTEMPTS)
 
 
 def athlete_passing(aid, year):
@@ -513,7 +576,7 @@ def total(t, version):
 
 # ---------- gathering ----------
 FIELDS = ("qb", "backup_qb", "qb_status", "qb_starts", "qb_rush", "def", "starters", "backups", "fg40", "pr_tds",
-          "rushoff", "passoff", "rushdef", "passdef")
+          "rushoff", "passoff", "rushdef", "passdef", "pd")
 
 
 def need(side, flag, what, team):
@@ -537,6 +600,9 @@ def build_team(side, name, ov, ctx, versions):
     # ---- quarterbacks: today's starter + his backup ----
     s_name, b_name = "starter", "backup"
     s_rating, b_rating = ov["qb"], ov["backup_qb"]
+    s_raw, s_att = s_rating, 0       # this season's own rating and passes, before any fill-in
+    use_power = bool(POWER & set(versions))
+    last_qb = None                   # (rating, attempts) last season, for v4
     status = ov["qb_status"]
     starts = ov["qb_starts"]
     qb_rush = ov["qb_rush"]
@@ -544,13 +610,16 @@ def build_team(side, name, ov, ctx, versions):
         info = _safe(athlete_passing, qb_ids[0], year)
         if info:
             s_name, s_rating, att, fetched_starts, fetched_rush = info
+            s_raw, s_att = s_rating, att
+            if use_power:
+                last_qb = _safe(athlete_rating, qb_ids[0], year - 1)
             if qb_rush is None:
                 qb_rush = fetched_rush
             if starts is None:
                 starts = fetched_starts if fetched_starts is not None else att // 30
                 if fetched_starts is None:
                     notes.append(f"games started not listed, estimated {starts} from pass attempts")
-            if s_rating is not None and att < MIN_ATTEMPTS:
+            if att < MIN_ATTEMPTS:
                 notes.append(f"{s_name} has only {att:.0f} passes this season, "
                              f"assumed a typical {REPLACEMENT_RATING:.0f} instead")
                 s_rating = REPLACEMENT_RATING
@@ -572,9 +641,17 @@ def build_team(side, name, ov, ctx, versions):
     if status is None:
         status = qb_status(status_of.get(qb_ids[0])) if qb_ids else "healthy"
 
+    # Parts only some versions use. When only v4 runs (it doesn't use them), a missing
+    # number (e.g. week 1, before any games) is filled with an average instead of stopping.
+    strict_def = any("d" in WEIGHTS[v] for v in versions)
+    strict_k = any("k" in WEIGHTS[v] for v in versions)
+    strict_ranks = bool((MATCHUPS - POWER) & set(versions))
+
     drank = ov["def"] if ov["def"] is not None else ctx["def_ranks"].get(tid)
     if drank is None:
-        need(side, "def", "points-allowed rank", tname)
+        if strict_def:
+            need(side, "def", "points-allowed rank", tname)
+        notes.append("no points-allowed rank yet")
 
     if ov["starters"] is not None:
         st, bk = ov["starters"], ov["backups"] or 0
@@ -589,12 +666,32 @@ def build_team(side, name, ov, ctx, versions):
     s_rating -= penalty
     rating = expected_qb(s_rating, b_rating, status)
 
+    # ---- v4: QB blended with last season, and power (point differential) ----
+    qb4_rating, s4_rating, power, pd_info = rating, None, None, None
+    if use_power:
+        blended = qb_with_last_season(s_raw, s_att, last_qb)
+        if blended is not None:
+            s4_rating = blended - penalty
+            qb4_rating = expected_qb(s4_rating, b_rating, status)
+        if ov["pd"] is not None:
+            pd_info = (ov["pd"], ov["pd"], None)
+        else:
+            cur, prev = ctx.get("records", {}).get(tid), ctx.get("prev_records", {}).get(tid)
+            if cur is None and prev is None:
+                need(side, "pd", "point differential per game", tname)
+            pd_info = blended_pd(cur, prev)
+            if prev is None:
+                notes.append("last season's record not found, power uses this season only")
+        power = power_score(pd_info[0])
+
     # ---- kicker: field goals from 40+ ----
     fg = parse_fg(ov["fg40"]) if ov["fg40"] else None
     if fg is None and online:
         fg = fg40_from_stats(ctx["own"].get(tid) or _safe(team_stats, tid, year) or {})
     if fg is None:
-        need(side, "fg40", "field goals from 40+ yards (made/attempted)", tname)
+        if strict_k:
+            need(side, "fg40", "field goals from 40+ yards (made/attempted)", tname)
+        fg = (0.0, 0.0)
     pr_tds = ov["pr_tds"]
     if pr_tds is None and online:
         pr_tds = pr_tds_from_stats(ctx["own"].get(tid) or _safe(team_stats, tid, year) or {})
@@ -611,19 +708,25 @@ def build_team(side, name, ov, ctx, versions):
             r = ov[flag]
             if r is None:
                 r = (ctx["mranks"].get(key) or {}).get(tid)
-            if r is None:
+            if r is None and strict_ranks:
                 need(side, flag, what, tname)
             ranks[flag] = r
+        if None in ranks.values():
+            notes.append("no run/pass ranks yet, run matchup set to average")
 
     return dict(name=tname, abbr=t.get("abbreviation"), rating=rating, rank=drank, starters=st, backups=bk, notes=notes,
                 s_name=s_name, s_rating=s_rating, b_name=b_name, b_rating=b_rating, status=status,
                 fg=fg, pr_tds=pr_tds, k=kicker_score(*fg, pr_tds), starts=starts, penalty=penalty,
-                qb_rush=qb_rush,
-                qb=qb_score(rating), d=rank_score(drank), h=health_score(st, bk), ranks=ranks)
+                qb_rush=qb_rush, last_qb=last_qb, s4_rating=s4_rating, qb4=qb_score(qb4_rating),
+                pow=power, pd=pd_info,
+                qb=qb_score(rating), d=rank_score(drank) if drank else 50.0, h=health_score(st, bk), ranks=ranks)
 
 
 def add_matchups(a, b):
     for me, them in ((a, b), (b, a)):
+        if None in me["ranks"].values() or None in them["ranks"].values():
+            me["mobile"], me["run"], me["pass"] = 0.0, 50.0, 50.0  # early season: no ranks yet
+            continue
         me["mobile"] = mobile_qb_bonus(me["qb_rush"], them["ranks"]["rushdef"])
         me["run"] = min(100.0, matchup(me["ranks"]["rushoff"], them["ranks"]["rushdef"]) + me["mobile"])
         me["pass"] = matchup(me["ranks"]["passoff"], them["ranks"]["passdef"])
@@ -639,13 +742,22 @@ def print_team(t, opp, versions):
     if t["penalty"]:
         print(f"     {RED}new starter: {t['starts']} starts this season, -{t['penalty']} rating{RESET}")
     print(f"     backup    {t['b_name']} {t['b_rating']:.1f}  {w:.0%}")
-    print(f"  Defense      {color_score(t['d'])}   (#{t['rank']} in points allowed)")
+    if POWER & set(versions):
+        if t["s4_rating"] is not None:
+            print(f"  QB+last yr   {color_score(t['qb4'])}   (starter {t['s4_rating']:.1f} after blending in "
+                  f"last season's {t['last_qb'][0]:.1f})")
+        blend, now, last = t["pd"]
+        sign = lambda v: "n/a" if v is None else f"{v:+.1f}"
+        print(f"  Power        {color_score(t['pow'])}   ({blend:+.1f} pts/game: this season {sign(now)}, "
+              f"last season {sign(last)})")
+    rank_txt = f"#{t['rank']} in points allowed" if t["rank"] else "no games yet"
+    print(f"  Defense      {color_score(t['d'])}   ({rank_txt})")
     print(f"  Health       {color_score(t['h'])}   ({t['starters']} starters, {t['backups']} backups out)")
     made, att = t["fg"]
     pct = f"{made / att:.0%}" if att else "no attempts"
     bump = f", +{PR_TD_BONUS * min(t['pr_tds'], PR_TD_CAP)} for {t['pr_tds']} punt return TD" if t["pr_tds"] else ""
     print(f"  Special tms  {color_score(t['k'])}   ({made:.0f}/{att:.0f} FGs from 40+, {pct}{bump})")
-    if MATCHUPS & set(versions):
+    if MATCHUPS & set(versions) and None not in t["ranks"].values() and None not in opp["ranks"].values():
         r, o = t["ranks"], opp["ranks"]
         print(f"  Run matchup  {color_score(t['run'])}   (#{r['rushoff']} rushing O vs #{o['rushdef']} run D)")
         if t["mobile"]:
@@ -657,12 +769,38 @@ def print_team(t, opp, versions):
         print(f"  {YELLOW}note: {n}{RESET}")
 
 
+def best_version():
+    return BEST
+
+
 def resolve_versions(model="best"):
     if model == "best":
-        return ["v3" if "v3" in WEIGHTS else "v2"]
+        return [best_version()]
     if model == "all":
-        return [v for v in ("v1", "v2", "v3") if v in WEIGHTS]
+        return [v for v in ("v1", "v2", "v3", "v4") if v in WEIGHTS]
     return [model]
+
+
+def load_context(versions, progress=None, year=None, need_def=True):
+    """League-wide data every game needs: team list, standings, defense ranks,
+    last season's standings (v4) and run/pass ranks. Raises on network errors."""
+    progress = progress or (lambda text: None)
+    vs = set(versions)
+    ctx = {"teams": None, "year": year or season_year(), "def_ranks": {}, "mranks": {}, "own": {},
+           "records": {}, "prev_records": {}}
+    progress("Loading the team list from ESPN")
+    ctx["teams"] = load_teams()
+    if need_def or POWER & vs:
+        progress("Reading the standings (points scored and allowed)")
+        ctx["records"] = standings_records()
+        ctx["def_ranks"] = defense_ranks(ctx["records"])
+    if POWER & vs:
+        progress("Reading last season's standings")
+        ctx["prev_records"] = _safe(standings_records, ctx["year"] - 1) or {}
+    if MATCHUPS & vs:
+        progress("Reading rushing and passing stats for all 32 teams")
+        ctx["mranks"], ctx["own"] = matchup_ranks(ctx["teams"], ctx["year"])
+    return ctx
 
 
 def predict_game(away, home, neutral=False, model="best", ctx=None, progress=None):
@@ -673,16 +811,10 @@ def predict_game(away, home, neutral=False, model="best", ctx=None, progress=Non
     progress = progress or (lambda text: None)
     versions = resolve_versions(model)
     none = {k: None for k in FIELDS}
-    if ctx is None or not ctx.get("teams") or (MATCHUPS & set(versions) and not ctx.get("mranks")):
-        ctx = {"teams": None, "year": season_year(), "def_ranks": {}, "mranks": {}, "own": {}}
+    if (ctx is None or not ctx.get("teams") or (MATCHUPS & set(versions) and not ctx.get("mranks"))
+            or (POWER & set(versions) and not ctx.get("records"))):
         try:
-            progress("Loading the team list from ESPN")
-            ctx["teams"] = load_teams()
-            progress("Ranking all 32 defenses by points allowed")
-            ctx["def_ranks"] = defense_ranks()
-            if MATCHUPS & set(versions):
-                progress("Reading rushing and passing stats for all 32 teams")
-                ctx["mranks"], ctx["own"] = matchup_ranks(ctx["teams"], ctx["year"])
+            ctx = load_context(versions, progress)
         except Exception as e:
             raise SystemExit(f"Couldn't reach ESPN ({e}). Check your connection and try again.")
     progress(f"Checking {away}: QBs, injuries, kicker")
@@ -702,9 +834,9 @@ def main():
     p = argparse.ArgumentParser(description="Predict an NFL matchup.")
     p.add_argument("team_a")
     p.add_argument("team_b")
-    p.add_argument("--model", choices=("best", "v1", "v2", "v3", "all"), default="best",
-                   help="best = the tuned version if tune.py has run, else v2 (default); "
-                        "v1 = simple, v2 = run/pass matchups, v3 = tuned; all = every version side by side")
+    p.add_argument("--model", choices=("best", "v1", "v2", "v3", "v4", "all"), default="best",
+                   help="best = v4 power (default); v1 = simple, v2 = run/pass matchups, "
+                        "v3 = tuned by tune.py; v4 = power; all = every version side by side")
     p.add_argument("--home", choices=("a", "b", "neutral"), default="b",
                    help="which team is at home: b (the second team, default), a, or neutral")
     for side in ("a", "b"):
@@ -725,13 +857,10 @@ def main():
         p.add_argument(f"--{side}-passoff", type=int, help="passing offense rank (1-32)")
         p.add_argument(f"--{side}-rushdef", type=int, help="run defense rank (1-32)")
         p.add_argument(f"--{side}-passdef", type=int, help="pass defense rank (1-32)")
+        p.add_argument(f"--{side}-pd", type=float,
+                       help="point differential per game this season (v4 power; skips the last-season blend)")
     args = p.parse_args()
-    if args.model == "best":
-        versions = ["v3" if "v3" in WEIGHTS else "v2"]
-    elif args.model == "all":
-        versions = [v for v in ("v1", "v2", "v3") if v in WEIGHTS]
-    else:
-        versions = [args.model]
+    versions = resolve_versions(args.model)
     if "v3" in versions and "v3" not in WEIGHTS:
         sys.exit("No tuned version yet. Run tune.py first (menu: Tune the weights).")
 
@@ -739,21 +868,17 @@ def main():
         return {k: getattr(args, f"{side}_{k}") for k in FIELDS}
 
     oa, ob = ov("a"), ov("b")
-    needed = ["qb", "def", "starters", "fg40"] +(["rushoff", "passoff", "rushdef", "passdef"] if MATCHUPS & set(versions) else [])
+    needed = (["qb", "def", "starters", "fg40"]
+              + (["rushoff", "passoff", "rushdef", "passdef"] if MATCHUPS & set(versions) else [])
+              + (["pd"] if POWER & set(versions) else []))
     all_manual = all(oa[k] is not None and ob[k] is not None for k in needed)
 
-    ctx = {"teams": None, "year": season_year(), "def_ranks": {}, "mranks": {}, "own": {}}
+    ctx = {"teams": None, "year": season_year(), "def_ranks": {}, "mranks": {}, "own": {},
+           "records": {}, "prev_records": {}}
     with Status() as st:
         if not all_manual:
             try:
-                st.set("Loading the team list from ESPN")
-                ctx["teams"] = load_teams()
-                if oa["def"] is None or ob["def"] is None:
-                    st.set("Ranking all 32 defenses by points allowed")
-                    ctx["def_ranks"] = defense_ranks()
-                if MATCHUPS & set(versions):
-                    st.set("Reading rushing and passing stats for all 32 teams")
-                    ctx["mranks"], ctx["own"] = matchup_ranks(ctx["teams"], ctx["year"])
+                ctx = load_context(versions, st.set, need_def=oa["def"] is None or ob["def"] is None)
             except Exception as e:
                 st.stop()
                 sys.exit(f"Couldn't reach ESPN ({e}). Check your connection, or pass every number by hand.")
@@ -796,7 +921,7 @@ def main():
         if same_pick and gap < 10:
             print(f"  {GREEN}All versions agree (only {gap:.0f} points apart).{RESET}")
         elif same_pick:
-            print(f"  {YELLOW}Same favorite, but {gap:.0f} points apart - the run/pass matchups matter here.{RESET}")
+            print(f"  {YELLOW}Same favorite, but {gap:.0f} points apart - the versions weigh this game differently.{RESET}")
         else:
             print(f"  {RED}The versions pick different winners - treat this game as a toss-up.{RESET}")
     print()
