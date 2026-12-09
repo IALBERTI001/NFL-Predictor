@@ -14,7 +14,10 @@ How it stays honest (no peeking at the future):
 
 What it can't do:
     Past injury reports aren't in ESPN's free feed, so health is set to 100 for both
-    teams in every game. The backtest grades the QB, defense and run/pass parts only.
+    teams in every game. The backtest grades the QB, defense, power and run/pass parts.
+    v4 uses the team's season passer rating here (no last-season QB blend), and last
+    season's point differential only if that season is saved too (backtest it first).
+    For the full test of v4 on 2013-2026 games, see research/.
 
 Downloaded games are saved to nfl_cache_<season>.json so later runs are fast.
 Only the Python standard library is used, and it reuses the scoring from predict.py,
@@ -31,8 +34,10 @@ from collections import defaultdict
 import time
 from concurrent.futures import ThreadPoolExecutor, as_completed
 
-from predict import (GREEN, YELLOW, RED, BOLD, RESET, WEIGHTS, Status, home_bonus, rank, rank_score,
-                     qb_score, matchup, win_prob, total, season_year)
+from predict import (GREEN, YELLOW, RED, BOLD, RESET, WEIGHTS, CURVE, CURVES, HOME_SCALE, Status, blended_pd,
+                     home_bonus, power_score, rank, rank_score, qb_score, matchup, win_prob, total, season_year)
+
+VERSIONS = ("v1", "v2", "v4")
 
 SCOREBOARD = "https://site.api.espn.com/apis/site/v2/sports/football/nfl/scoreboard"
 SUMMARY = "https://site.api.espn.com/apis/site/v2/sports/football/nfl/summary"
@@ -167,6 +172,7 @@ def standings_before(games, week):
             t = tot[tid]
             t["games"] += 1
             t["pts_allowed"] += g[f"{them}_pts"]
+            t["pts_for"] += g[f"{me}_pts"]
             t["rush_yds"] += mine.get("rush_yds", 0)
             t["pass_yds"] += mine.get("net_pass_yds", 0)
             t["rush_allowed"] += theirs.get("rush_yds", 0)
@@ -188,18 +194,32 @@ def ranks_before(games, week):
     }
 
 
-def team_profile(tid, tot, ranks):
+def team_profile(tid, tot, ranks, prev=None):
+    """prev = last season's {team_id: (games, points for, points against)} or None."""
     t = tot[tid]
     rating = passer_rating(t["cmp"], t["att"], t["pyds"], t["td"], t["int"])
+    pd, _, _ = blended_pd((t["games"], t["pts_for"], t["pts_allowed"]), (prev or {}).get(tid))
     # health and kicker are neutral here: past injury reports and kick distances aren't in the box scores
-    return {"qb": qb_score(rating), "d": rank_score(ranks["def"][tid]), "h": 100.0, "k": 50.0,
+    return {"qb": qb_score(rating), "qb4": qb_score(rating), "pow": power_score(pd),
+            "d": rank_score(ranks["def"][tid]), "h": 100.0, "k": 50.0,
             "ranks": {k: ranks[k][tid] for k in ("rushoff", "passoff", "rushdef", "passdef")}}
 
 
+def last_season_records(season):
+    """Final (games, points for, points against) per team from a saved earlier season, or None."""
+    cache_file = f"nfl_cache_{season - 1}.json"
+    if not os.path.exists(cache_file):
+        return None
+    with open(cache_file) as f:
+        games = [g for wk in json.load(f).values() for g in wk]
+    tot = standings_before(games, 99)
+    return {tid: (t["games"], t["pts_for"], t["pts_allowed"]) for tid, t in tot.items()}
+
+
 # ---------- grading ----------
-def grade(games, start_week):
-    results = {v: {"right": 0, "n": 0, "brier": 0.0} for v in ("v1", "v2")}
-    weekly = defaultdict(lambda: {v: [0, 0] for v in ("v1", "v2")})
+def grade(games, start_week, prev=None):
+    results = {v: {"right": 0, "n": 0, "brier": 0.0} for v in VERSIONS}
+    weekly = defaultdict(lambda: {v: [0, 0] for v in VERSIONS})
     weeks = sorted({g["week"] for g in games if g["week"] >= start_week})
     for week in weeks:
         tot, ranks = ranks_before(games, week)
@@ -209,14 +229,15 @@ def grade(games, start_week):
             h, a = g["home"], g["away"]
             if h not in ranks["def"] or a not in ranks["def"]:
                 continue  # a team with no games yet (e.g. early bye)
-            H, A = team_profile(h, tot, ranks), team_profile(a, tot, ranks)
+            H, A = team_profile(h, tot, ranks, prev), team_profile(a, tot, ranks, prev)
             H["run"] = matchup(H["ranks"]["rushoff"], A["ranks"]["rushdef"])
             H["pass"] = matchup(H["ranks"]["passoff"], A["ranks"]["passdef"])
             A["run"] = matchup(A["ranks"]["rushoff"], H["ranks"]["rushdef"])
             A["pass"] = matchup(A["ranks"]["passoff"], H["ranks"]["passdef"])
             home_won = g["home_pts"] > g["away_pts"]
-            for v in ("v1", "v2"):
-                p = win_prob(total(H, v) + home_bonus(g["home_name"])[0], total(A, v))
+            for v in VERSIONS:
+                bump = home_bonus(g["home_name"])[0] * HOME_SCALE.get(v, 1.0)
+                p = win_prob(total(H, v) + bump, total(A, v), CURVES.get(v, CURVE))
                 right = (p > 0.5) == home_won
                 r = results[v]
                 r["n"] += 1
@@ -236,18 +257,18 @@ def report(results, weekly, season, start_week):
     print(f"{BOLD}BACKTEST {season}, WEEKS {start_week}+{RESET}")
     print("(no past injury data:")
     print(" every team at full health)\n")
-    print("week   v1 simple   v2 matchups")
+    print("week  v1 simple   v2 matchup  v4 power")
     for week in sorted(weekly):
         cells = []
-        for v in ("v1", "v2"):
+        for v in VERSIONS:
             right, n = weekly[week][v]
             p = right / n * 100 if n else 0
             cells.append(f"{pct_color(p)}{right:2d}/{n:<2d} {p:3.0f}%{RESET}")
-        print(f"{week:>4}   {cells[0]}   {cells[1]}")
+        print(f"{week:>4}  {cells[0]}  {cells[1]}  {cells[2]}")
 
     print(f"\n{BOLD}OVERALL{RESET}       correct  confidence")
     best = None
-    for v, label in (("v1", "simple  "), ("v2", "matchups")):
+    for v, label in (("v1", "simple  "), ("v2", "matchups"), ("v4", "power   ")):
         r = results[v]
         if not r["n"]:
             continue
@@ -258,12 +279,11 @@ def report(results, weekly, season, start_week):
         if best is None or acc > best[1]:
             best = (v, acc)
     if results["v1"]["n"]:
-        a1 = results["v1"]["right"] / results["v1"]["n"] * 100
-        a2 = results["v2"]["right"] / results["v2"]["n"] * 100
-        if abs(a1 - a2) < 2:
-            print(f"{YELLOW}The two are basically tied.{RESET}")
+        accs = sorted(results[v]["right"] / results[v]["n"] * 100 for v in VERSIONS)
+        if accs[-1] - accs[-2] < 2:
+            print(f"{YELLOW}The top two are basically tied.{RESET}")
         else:
-            print(f"{GREEN}{best[0]} picked more winners.{RESET}")
+            print(f"{GREEN}{best[0]} picked the most winners.{RESET}")
     print("\nConfidence: lower is better.")
     print("A coin flip scores 0.250.")
     print("\nFor scale: home team every time")
@@ -285,8 +305,11 @@ def main():
         if not games:
             st.stop()
             sys.exit("No finished games found for that season.")
+        prev = last_season_records(args.season)
+        if prev is None:
+            st.log(f"No saved {args.season - 1} season: v4 power uses this season only", YELLOW)
         st.set(f"Grading {len(games)} games, week by week")
-        results, weekly = grade(games, args.start_week)
+        results, weekly = grade(games, args.start_week, prev)
         st.stop(f"Graded {len(games)} games")
     report(results, weekly, args.season, args.start_week)
 

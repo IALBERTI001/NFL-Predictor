@@ -77,8 +77,9 @@ It tries 21,760 weight mixes on every season you've backtested:
 QB, defense, run and pass weights, the home bump size, and
 how fast a score gap turns into a big win chance.
 
-It keeps the mix with the best confidence score and saves it.
-Predictions then use it as [b]v3 tuned[/b].
+It keeps the mix with the best confidence score and saves it
+as [b]v3 tuned[/b]. Predictions keep using [b]v4 power[/b]: on 2,093
+past games it beat every tuned mix of the old parts.
 
 [b]Fair test[/b]: it also tunes on one season and tests on another
 it never saw. If the tuned mix still wins there, the gain is real.
@@ -179,7 +180,10 @@ def breakdown(a, b, bump, pct_away, version_lines, notes=(), header_extra=None):
     t.add_column(an.upper(), justify="right", style=PHOSPHOR, no_wrap=True)
     t.add_column(bn.upper(), justify="right", style=PHOSPHOR, no_wrap=True)
     t.add_column("EDGE", no_wrap=True)
-    rows = [("QB", "qb"), ("DEFENSE", "d"), ("HEALTH", "h"), ("KICKING", "k")]
+    rows = [("QB", "qb4" if a.get("pow") is not None else "qb")]
+    if a.get("pow") is not None:
+        rows += [("POWER", "pow")]
+    rows += [("DEFENSE", "d"), ("HEALTH", "h"), ("KICKING", "k")]
     if "run" in a:
         rows += [("RUN GAME", "run"), ("PASS GAME", "pass")]
     for label, key in rows:
@@ -260,7 +264,7 @@ class NFLApp(App):
 
     def __init__(self):
         super().__init__()
-        self.version = "v3" if "v3" in predict.WEIGHTS else "v2"
+        self.version = predict.best_version()
         self.busy = None          # current step text while working
         self.busy_start = self.step_start = 0.0
         self.last_msg = ("READY", "")
@@ -693,7 +697,8 @@ class NFLApp(App):
                               style=PHOSPHOR if agree and spread < 10 else AMBER if agree else RED))
         extra = Text("NEUTRAL SITE" if g["neutral"] else
                      f"Home stadium loudness {g['loud']}/100" if g["loud"] is not None else "", style=DIM)
-        d.update(breakdown(g["a"], g["b"], g["bump"], g["results"][self.version], lines, [], extra))
+        bump = g["bump"] * predict.HOME_SCALE.get(self.version, 1.0)
+        d.update(breakdown(g["a"], g["b"], bump, g["results"][self.version], lines, [], extra))
 
     # ----- BACKTEST -----
     def fill_backtest_list(self):
@@ -783,7 +788,7 @@ class NFLApp(App):
         lv.clear()
         lv.append(ListItem(Label("RUN THE TUNER")))
         tuned = "v3" in predict.WEIGHTS
-        self.set_mode("tune", ["TUNED MIX IN USE (v3)" if tuned else "NOT TUNED YET - USING v2"],
+        self.set_mode("tune", ["TUNED MIX SAVED (v3) - PICKS USE v4" if tuned else "NOT TUNED - PICKS USE v4"],
                       "live" if tuned else "watch")
         lv.index = 0
         self.render_tune_detail()
@@ -842,8 +847,7 @@ class NFLApp(App):
                 predict.WEIGHTS["v3"] = {k: float(v) for k, v in t["weights"].items()}
                 predict.CURVES["v3"] = float(t["curve"])
                 predict.HOME_SCALE["v3"] = float(t["home_scale"])
-                self.version = "v3"
-                self.query_one("#sb-version", Static).update("V3 TUNED")
+                # v4 power stays the default: it beat the tuned mixes on past seasons.
             except (OSError, ValueError, KeyError):
                 pass
         self.fill_tune_list()
